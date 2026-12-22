@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import bisect
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from synaps.accelerators import resource_capacity_window_is_feasible
-from synaps.calendar import delay_start_to_open_shift
+from synaps.calendar import earliest_open_occupancy, open_shift_spans
 from synaps.solvers._time_windows import operation_latest_finish_offset_minutes
 from synaps.timegrain import duration_minutes_for
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Collection, Sequence
     from datetime import datetime
     from uuid import UUID
 
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
         AuxiliaryResource,
         Operation,
         OperationAuxRequirement,
+        Order,
         ScheduleProblem,
         WorkCenter,
     )
@@ -35,15 +37,22 @@ class DispatchContext:
     material_loss: dict[tuple[UUID, UUID, UUID], float]
     requirements_by_op: dict[UUID, list[OperationAuxRequirement]]
     resources_by_id: dict[UUID, AuxiliaryResource]
+    #: Orders by id: an operation starts no earlier than the release of its order.
+    orders_by_id: dict[UUID, Order] = field(default_factory=dict)
+    #: Open spans of the machines and resources that publish a calendar.
+    #: A missing id is open 24/7, an empty list is never open.
+    machine_shifts: dict[UUID, list[tuple[int, int]]] = field(default_factory=dict)
+    resource_shifts: dict[UUID, list[tuple[int, int]]] = field(default_factory=dict)
 
 
 class MachineIndex:
     """Incremental per-machine sorted assignment index with lazy caching.
 
     Avoids O(A) filter+sort on every ``find_earliest_feasible_slot`` call
-    by maintaining per-machine buckets via ``bisect.insort``.  Derived data
-    (setup-window starts, resource-capacity windows) is computed lazily and
-    invalidated on each ``add()``.
+    by keeping per-machine buckets sorted. Derived data (setup-window starts,
+    resource-capacity windows) is computed on first use; after that ``add()``
+    updates the two entries an insertion can change: the new operation and the
+    one behind it, whose setup now starts from another state.
     """
 
     __slots__ = (
@@ -68,12 +77,38 @@ class MachineIndex:
 
     def add(self, assignment: Assignment) -> None:
         bucket = self._by_machine.setdefault(assignment.work_center_id, [])
-        bisect.insort(bucket, assignment, key=lambda a: a.start_time)
+        position = bisect.bisect_right(bucket, assignment.start_time, key=lambda a: a.start_time)
+        bucket.insert(position, assignment)
         self._all.append(assignment)
-        if self._setup_window_starts is not None:
-            self._refresh_machine_setup_windows(assignment.work_center_id)
+        if self._setup_window_starts is None:
+            return
+        previous = bucket[position - 1] if position else None
+        self._setup_window_starts[assignment.operation_id] = self._setup_window_start(
+            previous, assignment
+        )
+        if position + 1 < len(bucket):
+            self._reset_setup_window(assignment, bucket[position + 1])
         if self._context.requirements_by_op.get(assignment.operation_id):
             self._append_assignment_resource_windows(assignment)
+
+    def remove(self, assignment: Assignment) -> None:
+        """Take ``assignment`` out again; the operation behind it is set up anew."""
+        bucket = self._by_machine[assignment.work_center_id]
+        position = position_of(assignment, bucket)
+        del bucket[position]
+        del self._all[position_of(assignment, self._all)]
+        if self._setup_window_starts is None:
+            return
+        begin = self._setup_window_starts.pop(assignment.operation_id)
+        end = _offset_minutes(self._context, assignment, end=True)
+        for requirement in self._context.requirements_by_op.get(assignment.operation_id, []):
+            window = (begin, end, int(requirement.quantity_needed))
+            for series_by_resource in self._resource_windows_cache.values():
+                series = series_by_resource.get(requirement.aux_resource_id)
+                if series is not None:
+                    series.drop(window)
+        if position < len(bucket):
+            self._reset_setup_window(bucket[position - 1] if position else None, bucket[position])
 
     def extend(self, assignments: list[Assignment]) -> None:
         """Bulk-load assignments with one sort per machine (residual cover)."""
@@ -92,6 +127,15 @@ class MachineIndex:
 
     def get_machine_assignments(self, work_center_id: Any) -> list[Assignment]:
         return self._by_machine.get(work_center_id, [])
+
+    def tail(self, work_center_id: Any) -> tuple[float, UUID | None]:
+        """End of the last operation on a machine and the state it left."""
+        bucket = self._by_machine.get(work_center_id)
+        if not bucket:
+            return 0.0, None
+        last = bucket[-1]
+        state: UUID | None = _assignment_state_id(self._context, last)
+        return _offset_minutes(self._context, last, end=True), state
 
     @property
     def all_assignments(self) -> list[Assignment]:
@@ -120,72 +164,62 @@ class MachineIndex:
 
     # -- internal ---------------------------------------------------------
 
-    def _setup_windows_for_assignments(
-        self, machine_assignments: list[Assignment]
-    ) -> dict[Any, float]:
-        ctx = self._context
-        result: dict[Any, float] = {}
-        previous: Assignment | None = None
-        for assignment in machine_assignments:
-            start_offset = _offset_minutes(ctx, assignment, end=False)
-            if previous is None:
-                result[assignment.operation_id] = start_offset
-            else:
-                prev_state = _assignment_state_id(ctx, previous)
-                cur_state = _assignment_state_id(ctx, assignment)
-                setup_before = (
-                    ctx.setup_minutes.get(
-                        (assignment.work_center_id, prev_state, cur_state),
-                        0,
-                    )
-                    if prev_state is not None and cur_state is not None
-                    else 0
-                )
-                result[assignment.operation_id] = start_offset - setup_before
-            previous = assignment
-        return result
+    def _setup_window_start(self, previous: Assignment | None, current: Assignment) -> float:
+        """Offset at which the setup of ``current`` after ``previous`` begins."""
+        return _offset_minutes(self._context, current, end=False) - _setup_between(
+            self._context, previous, current
+        )
 
     def _compute_setup_window_starts(self) -> dict[Any, float]:
         result: dict[Any, float] = {}
         for machine_assignments in self._by_machine.values():
-            result.update(self._setup_windows_for_assignments(machine_assignments))
+            previous: Assignment | None = None
+            for assignment in machine_assignments:
+                result[assignment.operation_id] = self._setup_window_start(previous, assignment)
+                previous = assignment
         return result
 
-    def _refresh_machine_setup_windows(self, work_center_id: Any) -> None:
-        if self._setup_window_starts is None:
+    def _reset_setup_window(self, previous: Assignment | None, following: Assignment) -> None:
+        """``following`` has a new predecessor: move the start of its occupancy."""
+        starts = self.get_setup_window_starts()
+        before = starts[following.operation_id]
+        after = self._setup_window_start(previous, following)
+        if after == before:
             return
-        self._setup_window_starts.update(
-            self._setup_windows_for_assignments(self._by_machine.get(work_center_id, []))
-        )
+        starts[following.operation_id] = after
+        end_offset = _offset_minutes(self._context, following, end=True)
+        for requirement in self._context.requirements_by_op.get(following.operation_id, []):
+            window = (before, end_offset, int(requirement.quantity_needed))
+            for series_by_resource in self._resource_windows_cache.values():
+                series = series_by_resource.get(requirement.aux_resource_id)
+                if series is not None and window in series.windows:
+                    index = series.windows.index(window)
+                    series.windows[index] = (after, end_offset, window[2])
+                    series.start_offsets[index] = after
 
     def _append_assignment_resource_windows(self, assignment: Assignment) -> None:
         """Keep cached aux occupancy current without rebuilding 20k frozen rows."""
 
         if not self._resource_windows_cache:
             return
-        requirements = self._context.requirements_by_op.get(assignment.operation_id, [])
-        if not requirements:
-            return
-        start_offset = self.get_setup_window_starts().get(
-            assignment.operation_id,
-            _offset_minutes(self._context, assignment, end=False),
-        )
+        start_offset = self.get_setup_window_starts()[assignment.operation_id]
         end_offset = _offset_minutes(self._context, assignment, end=True)
-        for required_ids, series_by_resource in self._resource_windows_cache.items():
-            for requirement in requirements:
-                resource_id = requirement.aux_resource_id
-                if resource_id not in required_ids:
+        for requirement in self._context.requirements_by_op.get(assignment.operation_id, []):
+            window = (start_offset, end_offset, int(requirement.quantity_needed))
+            for series_by_resource in self._resource_windows_cache.values():
+                series = series_by_resource.get(requirement.aux_resource_id)
+                if series is None:
                     continue
-                previous = series_by_resource.get(resource_id)
-                windows = list(previous.windows) if previous is not None else []
-                windows.append((start_offset, end_offset, int(requirement.quantity_needed)))
-                series_by_resource[resource_id] = ResourceWindowSeries(
-                    windows=windows,
-                    start_offsets=[window[0] for window in windows],
-                    end_offsets=[window[1] for window in windows],
-                    quantities=[window[2] for window in windows],
-                    ends_sorted=sorted(window[1] for window in windows),
-                )
+                series.windows.append(window)
+                series.start_offsets.append(start_offset)
+                series.end_offsets.append(end_offset)
+                series.quantities.append(window[2])
+                bisect.insort(series.ends_sorted, end_offset)
+
+
+def position_of(assignment: Assignment, rows: Sequence[Assignment]) -> int:
+    """Index of this very object; comparing models field by field is slow."""
+    return next(index for index, row in enumerate(rows) if row is assignment)
 
 
 @dataclass(frozen=True)
@@ -204,6 +238,16 @@ class ResourceWindowSeries:
     end_offsets: list[float]
     quantities: list[int]
     ends_sorted: list[float]
+
+    def drop(self, window: tuple[float, float, int]) -> None:
+        index = self.windows.index(window)
+        for column in (self.windows, self.start_offsets, self.end_offsets, self.quantities):
+            del column[index]
+        del self.ends_sorted[bisect.bisect_left(self.ends_sorted, window[1])]
+
+
+#: Occupancy of the given resources by the assignments placed so far.
+_WindowsOf = Callable[[set[Any]], dict[Any, ResourceWindowSeries]]
 
 
 def recompute_assignment_setups(
@@ -228,23 +272,37 @@ def recompute_assignment_setups(
         machine_assignments.sort(key=lambda a: a.start_time)
         previous: Assignment | None = None
         for assignment in machine_assignments:
-            if previous is None:
-                assignment.setup_minutes = 0
-            else:
-                prev_state = _assignment_state_id(context, previous)
-                cur_state = _assignment_state_id(context, assignment)
-                assignment.setup_minutes = (
-                    context.setup_minutes.get(
-                        (assignment.work_center_id, prev_state, cur_state),
-                        0,
-                    )
-                    if prev_state is not None and cur_state is not None
-                    else 0
-                )
+            assignment.setup_minutes = _setup_between(context, previous, assignment)
             total_setup += assignment.setup_minutes
             previous = assignment
 
     return total_setup
+
+
+def with_actual_setups(
+    assignments: list[Assignment], context: DispatchContext
+) -> tuple[list[Assignment], float]:
+    """The plan with every changeover stamped for its real neighbour, and their sum.
+
+    A row whose stamp changes is replaced by a copy: it may belong to the plan
+    of the caller, who still needs it when the repair is turned down.
+    """
+    rows = list(assignments)
+    by_machine: dict[Any, list[int]] = {}
+    for index, assignment in enumerate(rows):
+        by_machine.setdefault(assignment.work_center_id, []).append(index)
+    total_setup = 0.0
+    for indices in by_machine.values():
+        indices.sort(key=lambda index: rows[index].start_time)
+        previous: Assignment | None = None
+        for index in indices:
+            current = rows[index]
+            setup = _setup_between(context, previous, current)
+            total_setup += setup
+            if setup != current.setup_minutes:
+                rows[index] = current.model_copy(update={"setup_minutes": setup})
+            previous = current
+    return rows, total_setup
 
 
 def has_aux_capacity_violation(
@@ -307,7 +365,24 @@ def build_dispatch_context(problem: ScheduleProblem) -> DispatchContext:
         },
         requirements_by_op=requirements_by_op,
         resources_by_id={resource.id: resource for resource in problem.auxiliary_resources},
+        orders_by_id={order.id: order for order in problem.orders},
+        machine_shifts=_published_shifts(problem.work_centers, problem.planning_horizon_start),
+        resource_shifts=_published_shifts(
+            problem.auxiliary_resources, problem.planning_horizon_start
+        ),
     )
+
+
+def _published_shifts(
+    owners: Sequence[WorkCenter] | Sequence[AuxiliaryResource], horizon_start: datetime
+) -> dict[UUID, list[tuple[int, int]]]:
+    """Open spans of every machine or resource that has a calendar."""
+    shifts: dict[UUID, list[tuple[int, int]]] = {}
+    for owner in owners:
+        spans = open_shift_spans(owner.calendar, horizon_start)
+        if spans is not None:
+            shifts[owner.id] = spans
+    return shifts
 
 
 def _offset_minutes(context: DispatchContext, assignment: Assignment, *, end: bool) -> float:
@@ -325,6 +400,29 @@ def _assignment_state_id(
     return operation.state_id if operation is not None else None
 
 
+def _setup_between(
+    context: DispatchContext, previous: Assignment | None, current: Assignment
+) -> int:
+    """Changeover minutes between two neighbours of one machine sequence."""
+    minutes, _material = changeover(
+        context,
+        current.work_center_id,
+        _assignment_state_id(context, previous),
+        _assignment_state_id(context, current),
+    )
+    return minutes
+
+
+def changeover(
+    context: DispatchContext, work_center_id: Any, from_state: Any | None, to_state: Any | None
+) -> tuple[int, float]:
+    """Minutes and material loss of a changeover; nothing without a neighbour."""
+    if from_state is None or to_state is None:
+        return 0, 0.0
+    key = (work_center_id, from_state, to_state)
+    return context.setup_minutes.get(key, 0), context.material_loss.get(key, 0.0)
+
+
 def _assignment_setup_window_starts(
     context: DispatchContext,
     scheduled_assignments: list[Assignment],
@@ -336,24 +434,12 @@ def _assignment_setup_window_starts(
 
     for machine_assignments in by_machine.values():
         machine_assignments.sort(key=lambda assignment: assignment.start_time)
-        previous_assignment: Assignment | None = None
+        previous: Assignment | None = None
         for assignment in machine_assignments:
-            start_offset = _offset_minutes(context, assignment, end=False)
-            if previous_assignment is None:
-                setup_window_starts[assignment.operation_id] = start_offset
-            else:
-                previous_state = _assignment_state_id(context, previous_assignment)
-                current_state = _assignment_state_id(context, assignment)
-                setup_before = (
-                    context.setup_minutes.get(
-                        (assignment.work_center_id, previous_state, current_state),
-                        0,
-                    )
-                    if previous_state is not None and current_state is not None
-                    else 0
-                )
-                setup_window_starts[assignment.operation_id] = start_offset - setup_before
-            previous_assignment = assignment
+            setup_window_starts[assignment.operation_id] = _offset_minutes(
+                context, assignment, end=False
+            ) - _setup_between(context, previous, assignment)
+            previous = assignment
 
     return setup_window_starts
 
@@ -418,15 +504,18 @@ def _resource_windows_by_resource(
             )
 
     return {
-        resource_id: ResourceWindowSeries(
-            windows=windows,
-            start_offsets=[window[0] for window in windows],
-            end_offsets=[window[1] for window in windows],
-            quantities=[window[2] for window in windows],
-            ends_sorted=sorted(window[1] for window in windows),
-        )
-        for resource_id, windows in resource_windows.items()
+        resource_id: _window_series(windows) for resource_id, windows in resource_windows.items()
     }
+
+
+def _window_series(windows: list[tuple[float, float, int]]) -> ResourceWindowSeries:
+    return ResourceWindowSeries(
+        windows=windows,
+        start_offsets=[window[0] for window in windows],
+        end_offsets=[window[1] for window in windows],
+        quantities=[window[2] for window in windows],
+        ends_sorted=sorted(window[1] for window in windows),
+    )
 
 
 def _candidate_starts(
@@ -469,20 +558,6 @@ def _candidate_starts(
     return sorted(starts)
 
 
-def _clip_start_to_calendar(
-    work_center: Any,
-    gap_start: float,
-    duration: float,
-    horizon_start: datetime,
-) -> float | None:
-    """Delay processing start into an open shift, or None if none fits."""
-
-    calendar = getattr(work_center, "calendar", None) or []
-    if not calendar:
-        return gap_start
-    return delay_start_to_open_shift(gap_start, duration, calendar, horizon_start)
-
-
 APPEND_GAP_SCAN_MIN_OPS = 2000
 
 
@@ -520,7 +595,21 @@ def find_earliest_feasible_slot(
     machine_index: MachineIndex | None = None,
     *,
     gap_scan: str = "all",
+    latest_end: float | None = None,
 ) -> SlotCandidate | None:
+    """Earliest legal placement of ``operation`` on one machine, or ``None``.
+
+    Legal means what the notary checks: the occupancy ``[start - setup, end)``
+    follows the previous operation, ends inside the hard window of the
+    operation and by ``latest_end`` (the horizon, or the start of a fixed
+    successor), sits in one shift of the machine and of every resource held,
+    and keeps every pool within its size. The operation behind the gap gets a
+    new predecessor, so its own occupancy, now starting at the new setup, is
+    checked as well.
+
+    Without ``latest_end`` the slot may lie past the horizon: RHC extends its
+    own and counts what it clips.
+    """
     work_center: Any = context.wc_by_id.get(work_center_id)
     if work_center is None:
         from types import SimpleNamespace
@@ -531,13 +620,17 @@ def find_earliest_feasible_slot(
         requirement.aux_resource_id
         for requirement in context.requirements_by_op.get(operation.id, [])
     ]
-    required_resource_ids = set(aux_resource_ids)
-    resource_windows_by_resource, machine_assignments = _slot_machine_view(
+    windows_of, machine_assignments = _slot_machine_view(
         context,
         scheduled_assignments,
         work_center_id,
-        required_resource_ids,
         machine_index,
+    )
+    resource_windows_by_resource = windows_of(set(aux_resource_ids))
+    op_latest = operation_latest_finish_offset_minutes(operation, context.horizon_start)
+    deadline = min(
+        float("inf") if latest_end is None else latest_end,
+        float("inf") if op_latest is None else op_latest,
     )
 
     def evaluate_gap(
@@ -545,13 +638,13 @@ def find_earliest_feasible_slot(
     ) -> SlotCandidate | None:
         return _evaluate_slot_gap(
             context=context,
-            work_center=work_center,
             work_center_id=work_center_id,
             operation=operation,
             duration=duration,
             earliest_start=earliest_start,
-            scheduled_assignments=scheduled_assignments,
+            deadline=deadline,
             resource_windows_by_resource=resource_windows_by_resource,
+            windows_of=windows_of,
             aux_resource_ids=aux_resource_ids,
             previous=previous,
             following=following,
@@ -562,14 +655,12 @@ def find_earliest_feasible_slot(
             return evaluate_gap(None, None)
         return evaluate_gap(machine_assignments[-1], None)
     if gap_scan == "window":
-        op_latest = operation_latest_finish_offset_minutes(operation, context.horizon_start)
-        window_hi = float(op_latest) if op_latest is not None else float("inf")
         return _scan_gaps_overlapping_window(
             machine_assignments,
             evaluate_gap,
             context,
             float(earliest_start),
-            window_hi,
+            deadline,
         )
     return _scan_all_gaps(machine_assignments, evaluate_gap)
 
@@ -578,133 +669,287 @@ def _slot_machine_view(
     context: DispatchContext,
     scheduled_assignments: list[Assignment],
     work_center_id: UUID,
-    required_resource_ids: set[Any],
     machine_index: MachineIndex | None,
-) -> tuple[Any, list[Assignment]]:
+) -> tuple[_WindowsOf, list[Assignment]]:
+    """Occupancy lookup by resource ids, and the sequence of the machine."""
     if machine_index is not None:
         return (
-            machine_index.get_resource_windows(required_resource_ids),
+            machine_index.get_resource_windows,
             machine_index.get_machine_assignments(work_center_id),
         )
     setup_window_starts = _assignment_setup_window_starts(context, scheduled_assignments)
-    return (
-        _resource_windows_by_resource(
-            context,
-            scheduled_assignments,
-            setup_window_starts,
-            required_resource_ids,
-        ),
-        sorted(
-            [
-                assignment
-                for assignment in scheduled_assignments
-                if assignment.work_center_id == work_center_id
-            ],
-            key=lambda assignment: assignment.start_time,
-        ),
+
+    def windows_of(resource_ids: set[Any]) -> dict[Any, ResourceWindowSeries]:
+        return _resource_windows_by_resource(
+            context, scheduled_assignments, setup_window_starts, resource_ids
+        )
+
+    return windows_of, sorted(
+        [
+            assignment
+            for assignment in scheduled_assignments
+            if assignment.work_center_id == work_center_id
+        ],
+        key=lambda assignment: assignment.start_time,
     )
 
 
 def _evaluate_slot_gap(
     *,
     context: DispatchContext,
-    work_center: Any,
     work_center_id: UUID,
     operation: Operation,
     duration: float,
     earliest_start: float,
-    scheduled_assignments: list[Assignment],
-    resource_windows_by_resource: Any,
+    deadline: float,
+    resource_windows_by_resource: dict[Any, ResourceWindowSeries],
+    windows_of: _WindowsOf,
     aux_resource_ids: list[Any],
     previous: Assignment | None,
     following: Assignment | None,
 ) -> SlotCandidate | None:
+    """Earliest legal start between two neighbours of a machine sequence."""
     previous_end = _offset_minutes(context, previous, end=True) if previous is not None else 0.0
-    previous_state = _assignment_state_id(context, previous)
-    setup_before = (
-        context.setup_minutes.get((work_center_id, previous_state, operation.state_id), 0)
-        if previous_state is not None
-        else 0
+    setup_before, material_loss = changeover(
+        context, work_center_id, _assignment_state_id(context, previous), operation.state_id
     )
-    material_loss_before = (
-        context.material_loss.get((work_center_id, previous_state, operation.state_id), 0.0)
-        if previous_state is not None
-        else 0.0
+    setup_after, _material = changeover(
+        context, work_center_id, operation.state_id, _assignment_state_id(context, following)
     )
-    occupancy_earliest = max(previous_end, earliest_start - float(setup_before))
-    occupancy_start = _clip_start_to_calendar(
-        work_center,
-        occupancy_earliest,
-        duration + float(setup_before),
-        context.horizon_start,
-    )
-    if occupancy_start is None:
+    end_limit = deadline
+    if following is not None:
+        end_limit = min(deadline, _offset_minutes(context, following, end=False) - setup_after)
+    occupied_from = max(previous_end, earliest_start - setup_before)
+    if occupied_from + setup_before + duration > end_limit + 1e-9:
         return None
-    gap_start = occupancy_start + float(setup_before)
-    latest_start = _gap_latest_start(
+
+    windows = resource_windows_by_resource
+    if following is not None and windows:
+        windows = _with_reset_following(
+            context, windows, previous=previous, following=following, setup_after=setup_after
+        )
+    begin = earliest_legal_occupancy(
+        context,
+        operation.id,
+        work_center_id,
+        windows,
+        occupied_from,
+        setup_before + duration,
+        end_limit,
+    )
+    if begin is None:
+        return None
+    if following is not None and not _following_stays_legal(
         context,
         work_center_id,
-        operation,
-        duration,
-        following,
-    )
-    if gap_start > latest_start + 1e-9:
-        return None
-    for candidate_start in _candidate_starts(
-        context,
-        scheduled_assignments,
-        operation.id,
-        gap_start,
-        latest_start,
-        setup_before,
-        resource_windows_by_resource=resource_windows_by_resource,
+        windows_of,
+        previous=previous,
+        following=following,
+        setup_after=setup_after,
     ):
-        end_offset = candidate_start + duration
-        if candidate_start < gap_start - 1e-9 or candidate_start > latest_start + 1e-9:
-            continue
-        if _resource_is_feasible(
-            context,
-            resource_windows_by_resource,
-            operation.id,
-            candidate_start,
-            end_offset,
-            setup_before,
-        ):
-            return SlotCandidate(
-                start_offset=candidate_start,
-                end_offset=end_offset,
-                setup_minutes=setup_before,
-                material_loss=material_loss_before,
-                aux_resource_ids=aux_resource_ids,
-            )
-    return None
+        return None
+    return SlotCandidate(
+        start_offset=begin + setup_before,
+        end_offset=begin + setup_before + duration,
+        setup_minutes=setup_before,
+        material_loss=material_loss,
+        aux_resource_ids=aux_resource_ids,
+    )
 
 
-def _gap_latest_start(
+def earliest_legal_occupancy(
+    context: DispatchContext,
+    operation_id: UUID,
+    work_center_id: UUID,
+    windows: dict[Any, ResourceWindowSeries],
+    occupied_from: float,
+    occupied_minutes: float,
+    end_limit: float,
+) -> float | None:
+    """Earliest begin of an occupancy that the shifts and the pools allow.
+
+    The occupancy is setup and processing together, ``windows`` is what others
+    hold of the resources the operation needs. Let the least legal begin be
+    later than ``occupied_from``. Beginning a little earlier then breaks a rule
+    at the left end, and only two can break there: a shift had not opened yet,
+    or a unit had not been returned yet. So the search steps from one shift
+    opening or unit return to the next one and cannot jump over a legal begin.
+    """
+    calendars = _held_calendars(context, work_center_id, operation_id)
+    while True:
+        begin = earliest_open_occupancy(occupied_from, occupied_minutes, calendars)
+        if begin is None or begin + occupied_minutes > end_limit + 1e-9:
+            return None
+        end = begin + occupied_minutes
+        if _resource_is_feasible(context, windows, operation_id, begin, end, 0):
+            return begin
+        returned = _next_return(windows, begin)
+        if returned is None:
+            return None
+        occupied_from = returned
+
+
+def _held_calendars(
+    context: DispatchContext, work_center_id: UUID, operation_id: UUID
+) -> list[list[tuple[int, int]]]:
+    """Open spans of the machine and of every resource the operation holds."""
+    calendars = []
+    if work_center_id in context.machine_shifts:
+        calendars.append(context.machine_shifts[work_center_id])
+    if context.resource_shifts:
+        calendars.extend(
+            context.resource_shifts[requirement.aux_resource_id]
+            for requirement in context.requirements_by_op.get(operation_id, [])
+            if requirement.aux_resource_id in context.resource_shifts
+        )
+    return calendars
+
+
+def _next_return(windows: dict[Any, ResourceWindowSeries], after: float) -> float | None:
+    """First moment after ``after`` at which a unit of a held resource comes back."""
+    returns = []
+    for series in windows.values():
+        index = bisect.bisect_right(series.ends_sorted, after + 1e-9)
+        if index < len(series.ends_sorted):
+            returns.append(series.ends_sorted[index])
+    return min(returns, default=None)
+
+
+def _with_reset_following(
+    context: DispatchContext,
+    windows: dict[Any, ResourceWindowSeries],
+    *,
+    previous: Assignment | None,
+    following: Assignment,
+    setup_after: int,
+) -> dict[Any, ResourceWindowSeries]:
+    """The occupancy of others once ``following`` is set up from the new operation.
+
+    Only a setup that becomes shorter matters here: the new operation ends
+    before the new setup begins, so a longer one never meets it.
+    """
+    setup_now = _setup_between(context, previous, following)
+    requirements = [
+        requirement
+        for requirement in context.requirements_by_op.get(following.operation_id, [])
+        if requirement.aux_resource_id in windows
+    ]
+    if setup_after >= setup_now or not requirements:
+        return windows
+    start_offset = _offset_minutes(context, following, end=False)
+    end_offset = _offset_minutes(context, following, end=True)
+    changed = dict(windows)
+    for requirement in requirements:
+        quantity = int(requirement.quantity_needed)
+        rows = list(changed[requirement.aux_resource_id].windows)
+        stale = (start_offset - setup_now, end_offset, quantity)
+        if stale in rows:
+            rows[rows.index(stale)] = (start_offset - setup_after, end_offset, quantity)
+            changed[requirement.aux_resource_id] = _window_series(rows)
+    return changed
+
+
+def _following_stays_legal(
     context: DispatchContext,
     work_center_id: UUID,
-    operation: Operation,
-    duration: float,
-    following: Assignment | None,
-) -> float:
-    if following is not None:
-        following_start = _offset_minutes(context, following, end=False)
-        following_state = _assignment_state_id(context, following)
-        setup_after = (
-            context.setup_minutes.get(
-                (work_center_id, operation.state_id, following_state),
-                0,
+    windows_of: _WindowsOf,
+    *,
+    previous: Assignment | None,
+    following: Assignment,
+    setup_after: int,
+) -> bool:
+    """A longer setup of the next operation must fit its shifts and pools too."""
+    setup_now = _setup_between(context, previous, following)
+    if setup_after <= setup_now:
+        return True
+    start_offset = _offset_minutes(context, following, end=False)
+    occupied_from = start_offset - setup_after
+    occupied_minutes = _offset_minutes(context, following, end=True) - occupied_from
+    calendars = _held_calendars(context, work_center_id, following.operation_id)
+    if earliest_open_occupancy(occupied_from, occupied_minutes, calendars) != occupied_from:
+        return False
+    requirements = context.requirements_by_op.get(following.operation_id, [])
+    if not requirements:
+        return True
+    # Only the minutes the setup gains are new; the rest was legal already.
+    return _resource_is_feasible(
+        context,
+        windows_of({requirement.aux_resource_id for requirement in requirements}),
+        following.operation_id,
+        occupied_from,
+        start_offset - setup_now,
+        0,
+    )
+
+
+def machine_sequence_is_legal_without(
+    context: DispatchContext, machine_index: MachineIndex, assignment: Assignment
+) -> bool:
+    """May ``assignment`` go while the operation behind it stays where it is?
+
+    That operation is then set up from an earlier state, and the longer setup
+    has to fit behind the previous operation, into the shifts and the pools.
+    """
+    sequence = machine_index.get_machine_assignments(assignment.work_center_id)
+    position = position_of(assignment, sequence)
+    if position + 1 == len(sequence):
+        return True
+    previous = sequence[position - 1] if position else None
+    following = sequence[position + 1]
+    setup_after = _setup_between(context, previous, following)
+    if not _changeover_fits(context, previous, following, setup_after):
+        return False
+    return _following_stays_legal(
+        context,
+        assignment.work_center_id,
+        machine_index.get_resource_windows,
+        previous=assignment,
+        following=following,
+        setup_after=setup_after,
+    )
+
+
+def stranded_operations(
+    context: DispatchContext, sequence: list[Assignment], freed: Collection[UUID]
+) -> set[UUID]:
+    """What cannot stay on a machine once ``freed`` has left its sequence.
+
+    The next operation is then set up from an earlier state. A longer
+    changeover may not fit behind the previous operation or into the shift.
+    Whether the pools allow it depends on every machine, so an operation that
+    would hold units for longer counts as stranded without a closer look.
+    """
+    stranded: set[UUID] = set()
+    last_kept: Assignment | None = None
+    neighbour: Assignment | None = None
+    for current in sequence:
+        operation_id = current.operation_id
+        keeps = operation_id not in freed
+        if keeps and neighbour is not last_kept:
+            setup_after = _setup_between(context, last_kept, current)
+            keeps = setup_after <= _setup_between(context, neighbour, current) or (
+                not context.requirements_by_op.get(operation_id)
+                and _changeover_fits(context, last_kept, current, setup_after)
             )
-            if following_state is not None
-            else 0
-        )
-        latest_start = following_start - setup_after - duration
-    else:
-        latest_start = float("inf")
-    op_latest = operation_latest_finish_offset_minutes(operation, context.horizon_start)
-    if op_latest is not None:
-        latest_start = min(latest_start, op_latest - duration)
-    return latest_start
+            if not keeps:
+                stranded.add(operation_id)
+        if keeps:
+            last_kept = current
+        neighbour = current
+    return stranded
+
+
+def _changeover_fits(
+    context: DispatchContext, previous: Assignment | None, following: Assignment, setup: int
+) -> bool:
+    """Room for ``setup`` right before ``following``, behind ``previous`` and in a shift."""
+    previous_end = _offset_minutes(context, previous, end=True) if previous is not None else 0.0
+    occupied_from = _offset_minutes(context, following, end=False) - setup
+    if previous_end > occupied_from + 1e-9:
+        return False
+    occupied_minutes = _offset_minutes(context, following, end=True) - occupied_from
+    calendars = _held_calendars(context, following.work_center_id, following.operation_id)
+    return earliest_open_occupancy(occupied_from, occupied_minutes, calendars) == occupied_from
 
 
 def _scan_all_gaps(

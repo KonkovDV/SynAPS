@@ -166,7 +166,7 @@ def test_incremental_repair_cpsat_fallback_respects_frozen_predecessor() -> None
     assert repaired[0].start_time >= frozen.end_time
 
 
-def test_incremental_repair_infeasible_when_unrepaired_remain(monkeypatch) -> None:
+def test_incremental_repair_infeasible_when_unrepaired_remain(python_loops, monkeypatch) -> None:
     """C2: neighbourhood abort with remaining ops must not return FEASIBLE."""
     state = State(code="S")
     wc = WorkCenter(code="M", capability_group="G")

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from synaps.model import (
     ScheduleResult,
+    SolverErrorCategory,
     SolverStatus,
 )
 
@@ -50,6 +51,26 @@ def honest_status(status: SolverStatus, coverage: CoverageClass) -> SolverStatus
     return status
 
 
+def failure_category(
+    status: SolverStatus, coverage: CoverageClass, *, timed_out: bool = False
+) -> SolverErrorCategory:
+    """Category of a failure whose solver named the status only.
+
+    RHC and ALNS end with ``ERROR`` when the budget runs out before the plan is
+    complete; ``timed_out`` tells that from a plan that does not fit.
+    """
+
+    if status in {SolverStatus.FEASIBLE, SolverStatus.OPTIMAL}:
+        return SolverErrorCategory.NONE
+    if status is SolverStatus.INFEASIBLE:
+        return SolverErrorCategory.INFEASIBLE_OVERCONSTRAINED
+    if status is SolverStatus.ERROR and not timed_out:
+        return SolverErrorCategory.CONSTRUCTIVE_FAILURE
+    if coverage is CoverageClass.EMPTY:
+        return SolverErrorCategory.TIMEOUT_NO_SOLUTION
+    return SolverErrorCategory.TIMEOUT_PARTIAL
+
+
 def process_exit_code(status: SolverStatus, coverage: CoverageClass) -> int:
     """ADR-0005 process codes: 0 full success, 2 incomplete, 3 empty, 1 error."""
 
@@ -65,7 +86,7 @@ def process_exit_code(status: SolverStatus, coverage: CoverageClass) -> int:
 
 
 def stamp_honest_coverage(problem: ScheduleProblem, result: ScheduleResult) -> ScheduleResult:
-    """Apply empty-success demotion and record ``coverage_class`` on *result*."""
+    """Demote an empty success, record ``coverage_class``, name the failure if any."""
 
     # Audit 2026-10 (A-07): count DISTINCT operations. A duplicated assignment
     # is not coverage; counting rows let [op1, op1] read as FULL on a 2-op
@@ -76,4 +97,10 @@ def stamp_honest_coverage(problem: ScheduleProblem, result: ScheduleResult) -> S
     )
     result.metadata["coverage_class"] = coverage.value
     result.status = honest_status(result.status, coverage)
+    if result.error_category is SolverErrorCategory.NONE:
+        timed_out = any(
+            result.metadata.get(flag)
+            for flag in ("time_limit_reached", "time_limit_exhausted_before_search")
+        )
+        result.error_category = failure_category(result.status, coverage, timed_out=timed_out)
     return result

@@ -385,6 +385,7 @@ class TestGreedyDispatch:
 
     def test_returns_timeout_with_partial_schedule_when_budget_exhausted(
         self,
+        python_loops: None,
         simple_problem: ScheduleProblem,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:

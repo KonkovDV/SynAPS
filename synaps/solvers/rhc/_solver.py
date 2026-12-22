@@ -62,8 +62,8 @@ from synaps.solvers._dispatch_support import (
     build_dispatch_context,
     find_earliest_feasible_slot,
     operations_have_hard_windows,
-    recompute_assignment_setups,
 )
+from synaps.solvers._time_windows import operation_earliest_offset_minutes
 from synaps.solvers.coverage_outcome import stamp_honest_coverage
 from synaps.solvers.lower_bounds import compute_relaxed_makespan_lower_bound
 from synaps.solvers.rhc._admission import (
@@ -101,11 +101,10 @@ from synaps.solvers.rhc._window import (
     finalize_rhc_claim_status as _finalize_rhc_claim_status,
     reanchor_inner_assignments as _reanchor_inner_assignments,
     select_backtracking_assignments as _select_backtracking_assignments,
-    stabilization_pass_budget as _stabilization_pass_budget,
-    stabilize_temporal_consistency as _stabilize_temporal_consistency,
+    settle_committed_plan as _settle_committed_plan,
 )
 from synaps.solvers.sdst_matrix import SdstMatrix
-from synaps.timegrain import physical_processing_minutes_for
+from synaps.timegrain import min_duration_minutes_for, physical_processing_minutes_for
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -150,7 +149,30 @@ class RhcSolver(BaseSolver):
         return "rhc"
 
     def solve(self, problem: ScheduleProblem, **kwargs: Any) -> ScheduleResult:
-        result = _RhcRun(self, problem, self._resolve_kwargs(kwargs)).execute()
+        """Roll over the horizon with every lane of a parallel machine as a machine.
+
+        The dispatcher, the stabiliser and the setup stamps read a machine as
+        one sequence. On a ``max_parallel > 1`` machine they took two lawful
+        neighbours for a conflict and pushed one of them out of its shift.
+        """
+        from synaps.solvers.greedy_dispatch import (
+            _map_assignments_onto_virtual_lanes,
+            _unroll_lane_assignments,
+            _virtualize_parallel_lanes,
+        )
+
+        resolved = self._resolve_kwargs(kwargs)
+        on_lanes, lane_to_machine = _virtualize_parallel_lanes(problem)
+        warm_start = resolved.get("warm_start_assignments")
+        if lane_to_machine and warm_start:
+            resolved = {
+                **resolved,
+                "warm_start_assignments": _map_assignments_onto_virtual_lanes(
+                    list(warm_start), lane_to_machine, problem
+                ),
+            }
+        result = _RhcRun(self, on_lanes, resolved, stated=problem).execute()
+        _unroll_lane_assignments(result, lane_to_machine)
         return stamp_honest_coverage(problem, result)
 
     def _resolve_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -194,9 +216,22 @@ class RhcSolver(BaseSolver):
         problem: ScheduleProblem,
         result: dict[UUID, float],
     ) -> None:
-        """Compute earliest possible start offset for each operation
-        based on cumulative processing times through the precedence chain."""
+        """Earliest start of every operation that no schedule can beat.
+
+        The bound follows the precedence chain from the release of the order
+        and the published start, and takes each predecessor on its fastest
+        machine. The base duration is no bound: a machine faster than 1.0 ends
+        earlier, and a successor held back to it waited for nothing.
+        """
+        horizon_start = problem.planning_horizon_start
         ops_by_id = {op.id: op for op in problem.operations}
+        orders_by_id = {order.id: order for order in problem.orders}
+        wc_by_id = {work_center.id: work_center for work_center in problem.work_centers}
+
+        def released(op: Operation) -> float:
+            return operation_earliest_offset_minutes(
+                op, orders_by_id.get(op.order_id), horizon_start
+            )
 
         indegree = {op.id: 0 for op in problem.operations}
         successors: dict[UUID, list[UUID]] = {}
@@ -208,17 +243,19 @@ class RhcSolver(BaseSolver):
         queue: deque[UUID] = deque()
         for op in problem.operations:
             if indegree[op.id] == 0:
-                result[op.id] = 0.0
+                result[op.id] = released(op)
                 queue.append(op.id)
 
         while queue:
             current_id = queue.popleft()
             current_op = ops_by_id[current_id]
-            current_end = result.get(current_id, 0.0) + current_op.base_duration_min
+            shortest = min(
+                min_duration_minutes_for(current_op, wc_by_id[wc_id])
+                for wc_id in current_op.eligible_wc_ids or wc_by_id
+            )
+            current_end = result[current_id] + shortest
             for succ_id in successors.get(current_id, []):
-                existing = result.get(succ_id, 0.0)
-                if current_end > existing:
-                    result[succ_id] = current_end
+                result[succ_id] = max(current_end, released(ops_by_id[succ_id]))
                 indegree[succ_id] -= 1
                 if indegree[succ_id] == 0:
                     queue.append(succ_id)
@@ -561,12 +598,21 @@ class _RhcRun:
     preprocess_phase_ms: dict[str, int]
     _phase_t0: float
 
-    def __init__(self, solver: RhcSolver, problem: ScheduleProblem, kwargs: dict[str, Any]):
+    def __init__(
+        self,
+        solver: RhcSolver,
+        problem: ScheduleProblem,
+        kwargs: dict[str, Any],
+        *,
+        stated: ScheduleProblem,
+    ):
         self.solver = solver
         self.problem = problem
         self.t0 = time.monotonic()
         self.acceleration_status = get_acceleration_status()
-        self.global_lower_bound = compute_relaxed_makespan_lower_bound(problem)
+        # Read off the stated problem: the bound on the load of a parallel machine
+        # needs its lanes together, and ``problem`` has them apart.
+        self.global_lower_bound = compute_relaxed_makespan_lower_bound(stated)
         self.cfg = cfg = RhcRunConfig.from_kwargs(kwargs)
         ab = cfg.alns_budget
         # Materialize the budget-policy snapshots once; the pure kernels in
@@ -2304,26 +2350,19 @@ class _RhcRun:
 
     def _finalize(self) -> ScheduleResult:
         st = self.st
-        temporal_stabilization = _stabilize_temporal_consistency(
+        temporal_stabilization, hard_violations = _settle_committed_plan(
+            self.problem,
             st.committed_assignments,
-            ops_by_id=self.ops_by_id,
-            setup_minutes=self.dispatch_context.setup_minutes,
-            max_passes=_stabilization_pass_budget(
-                ops_by_id=self.ops_by_id, assigned_op_ids=st.committed_op_ids
-            ),
-            immutable_op_ids=st.sealed_window_op_ids,
-            horizon_end=self.original_horizon_end,
             dispatch_context=self.dispatch_context,
+            sealed_op_ids=st.sealed_window_op_ids,
         )
-        recompute_assignment_setups(st.committed_assignments, self.dispatch_context)
         if not st.committed_assignments:
             return self._empty_result(temporal_stabilization)
         final_obj = self.solver._evaluate_final(self.problem, st.committed_assignments, self.sdst)
         scheduled_count = len(st.committed_op_ids)
         total_ops = len(self.problem.operations)
         status, notary_meta = _finalize_rhc_claim_status(
-            problem=self.problem,
-            assignments=st.committed_assignments,
+            hard=hard_violations,
             scheduled_count=scheduled_count,
             total_ops=total_ops,
             stabilization=temporal_stabilization,

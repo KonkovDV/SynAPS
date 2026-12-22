@@ -13,7 +13,7 @@ cores): `GREED`, `BEAM-3`, `CPSAT-10`, `LBBD-5`, `ALNS-300`.
 | Model field | GREED | BEAM | CP-SAT | LBBD | ALNS | Guard / notes |
 |---|---|---|---|---|---|---|
 | `release_date` | ✅ | ✅ | ✅ | ✅ | ✅ | M1: `start >= release_offset`; `RELEASE_DATE_VIOLATION` in checker |
-| `max_parallel` | ✅ | ✅ | ✅ | ✅ | ✅ | M2: dispatch lane virtualization; CP-SAT native; LBBD via CP-SAT |
+| `max_parallel` | ✅ | ✅ | ✅ | ✅ | ✅ | M2: greedy, beam, ALNS and RHC plan each lane as a machine; CP-SAT does so where changeovers exist, else a cumulative; LBBD via CP-SAT. Without `lane_id` the checker looks for a legal split into lanes |
 | `speed_factor` | ✅ | ✅ | ✅ | ✅ | ✅ | duration = `base / speed` (when no override) |
 | `machine_duration_overrides` | ✅ | ✅ | ✅ | ✅ | ✅ | Wave 9 / T-30: `duration_minutes_for` per WC |
 | `predecessor_op_id` | ✅ | ✅ | ✅ | ✅ | ✅ | successor start ≥ predecessor end |

@@ -12,10 +12,12 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from synaps.model import Assignment, ScheduleProblem
+from synaps.timegrain import duration_minutes_for
 
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
-from synaps.timegrain import duration_minutes_for
+
+    from synaps.model import OperationMode
 
 
 def build_presence_intervals(
@@ -30,11 +32,20 @@ def build_presence_intervals(
     presences: dict[tuple[Any, Any], Any],
     selected_starts: dict[Any, Any],
     selected_ends: dict[Any, Any],
-) -> tuple[dict[Any, list[tuple[str, Any]]], dict[Any, list[tuple[Any, list[tuple[Any, int]]]]]]:
-    """One optional interval per machine, or per mode when the operation has modes."""
+) -> tuple[
+    dict[Any, list[tuple[str, Any]]],
+    dict[Any, list[tuple[Any, OperationMode]]],
+    dict[tuple[Any, Any], list[tuple[OperationMode, Any]]],
+]:
+    """One optional interval per machine, or per mode when the operation has modes.
+
+    Returns the mode flags by operation, the mode intervals by operation, and
+    the flags by (operation, machine), each with its mode.
+    """
 
     mode_vars: dict[Any, list[tuple[str, Any]]] = {}
-    mode_load: dict[Any, list[tuple[Any, list[tuple[Any, int]]]]] = {}
+    mode_load: dict[Any, list[tuple[Any, OperationMode]]] = {}
+    mode_choices: dict[tuple[Any, Any], list[tuple[OperationMode, Any]]] = {}
     for operation in problem.operations:
         selected_start = model.new_int_var(0, horizon, f"selected_start_{operation.id}")
         selected_end = model.new_int_var(0, horizon, f"selected_end_{operation.id}")
@@ -54,6 +65,7 @@ def build_presence_intervals(
                 presences,
                 mode_vars,
                 mode_load,
+                mode_choices,
             )
             continue
         _add_machine_intervals(
@@ -69,7 +81,7 @@ def build_presence_intervals(
             intervals,
             presences,
         )
-    return mode_vars, mode_load
+    return mode_vars, mode_load, mode_choices
 
 
 def _add_machine_intervals(
@@ -117,14 +129,15 @@ def add_mode_choice(
     intervals: dict[tuple[Any, Any], Any],
     presences: dict[tuple[Any, Any], Any],
     mode_vars: dict[Any, list[tuple[str, Any]]],
-    mode_load: dict[Any, list[tuple[Any, list[tuple[Any, int]]]]],
+    mode_load: dict[Any, list[tuple[Any, OperationMode]]],
+    mode_choices: dict[tuple[Any, Any], list[tuple[OperationMode, Any]]],
 ) -> None:
     """Bridge one (operation, machine) interval and one optional interval per mode."""
 
     durations = [mode.duration_min for mode in operation.modes]
     low, high = min(durations), max(durations)
     chosen: list[Any] = []
-    loads: list[tuple[Any, list[tuple[Any, int]]]] = []
+    loads: list[tuple[Any, OperationMode]] = []
     recorded = mode_vars.setdefault(operation.id, [])
     for work_center_id in eligible_ids:
         suffix = f"_{operation.id}_{work_center_id}"
@@ -151,12 +164,8 @@ def add_mode_choice(
             mode_interval = model.new_optional_interval_var(
                 start_var, mode.duration_min, end_var, flag, f"mspan{suffix}_{mode.code}"
             )
-            loads.append(
-                (
-                    mode_interval,
-                    [(item.aux_resource_id, item.quantity_needed) for item in mode.requirements],
-                )
-            )
+            loads.append((mode_interval, mode))
+            mode_choices.setdefault((operation.id, work_center_id), []).append((mode, flag))
         model.add(sum(on_machine) == 1).only_enforce_if(presence)
         model.add(sum(on_machine) == 0).only_enforce_if(presence.negated())
     model.add_exactly_one(chosen)

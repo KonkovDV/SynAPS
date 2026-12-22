@@ -493,6 +493,7 @@ class TestIncrementalRepair:
 
     def test_uses_cpsat_fallback_when_constructive_dispatch_finds_no_slot(
         self,
+        python_loops: None,
         simple_problem: ScheduleProblem,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:

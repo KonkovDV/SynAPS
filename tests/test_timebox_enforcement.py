@@ -77,7 +77,9 @@ def test_beam_honors_shared_deadline() -> None:
     }
 
 
-def test_beam_stops_when_slot_search_is_slow(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_beam_stops_when_slot_search_is_slow(
+    python_loops: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Forced-slow find_earliest must still return inside 1.2x+1s of a 1s box."""
 
     import synaps.solvers.greedy_dispatch as gd

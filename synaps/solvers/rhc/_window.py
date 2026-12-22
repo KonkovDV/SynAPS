@@ -13,9 +13,11 @@ the R7 subpackage split (see AGENTS.md Wave 4 / R7 roadmap):
 * `select_backtracking_assignments` — when bounded backtracking is on,
   rewind a tail of recent commits whose end time falls into the
   next-window backtracking horizon.
-* `stabilize_temporal_consistency` — bounded forward-only pass that
-  repairs residual precedence and machine/setup conflicts in an
-  assignment list before final objective evaluation.
+* `settle_committed_plan` — ask the notary for a verdict on the finished
+  plan, and `stabilize_temporal_consistency` only when it objects: a
+  bounded forward-only pass over residual precedence, machine/setup and
+  pool conflicts. The pass does not read calendars, so a lawful plan
+  must not go through it.
 
 Academic basis:
 
@@ -48,6 +50,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from synaps.model import Assignment, ScheduleProblem, SolverStatus
+from synaps.solvers._dispatch_support import recompute_assignment_setups
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -55,6 +58,27 @@ if TYPE_CHECKING:
 
     from synaps.model import Operation
     from synaps.solvers._dispatch_support import DispatchContext
+    from synaps.solvers.feasibility_checker import FeasibilityViolation
+
+#: Violations a later start may cure; the stabiliser runs for nothing else.
+_CURED_BY_A_LATER_START = frozenset(
+    {
+        "PRECEDENCE_VIOLATION",
+        "MACHINE_CAPACITY_VIOLATION",
+        "MACHINE_OVERLAP",
+        "SETUP_GAP_VIOLATION",
+        "AUX_RESOURCE_CAPACITY_VIOLATION",
+    }
+)
+#: Report of a stabiliser that had nothing to do.
+_NOTHING_MOVED = {
+    "passes": 0,
+    "precedence_shifts": 0,
+    "machine_shifts": 0,
+    "aux_shifts": 0,
+    "ceiling_blocks": 0,
+    "converged": 1,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -804,16 +828,8 @@ def stabilize_temporal_consistency(
     Returns passes/shift counters plus ``converged`` (1/0).
     """
     sealed = set(immutable_op_ids or ())
-    empty = {
-        "passes": 0,
-        "precedence_shifts": 0,
-        "machine_shifts": 0,
-        "aux_shifts": 0,
-        "ceiling_blocks": 0,
-        "converged": 1,
-    }
     if not assignments:
-        return empty
+        return dict(_NOTHING_MOVED)
 
     assignment_by_op: dict[UUID, Assignment] = {
         assignment.operation_id: assignment for assignment in assignments
@@ -863,10 +879,45 @@ def stabilize_temporal_consistency(
     }
 
 
-def finalize_rhc_claim_status(
-    *,
+def settle_committed_plan(
     problem: ScheduleProblem,
     assignments: list[Assignment],
+    *,
+    dispatch_context: DispatchContext,
+    sealed_op_ids: set[UUID],
+) -> tuple[dict[str, int], list[FeasibilityViolation]]:
+    """Stamp the changeovers and judge the plan, moving work only if that may help.
+
+    Returns the report of the stabiliser and the proven hard violations left.
+    """
+    from synaps.solvers.feasibility_checker import FeasibilityChecker, proven_hard_violations
+
+    def judge() -> list[FeasibilityViolation]:
+        recompute_assignment_setups(assignments, dispatch_context)
+        checker = FeasibilityChecker()
+        return proven_hard_violations(checker.check(problem, assignments, exhaustive=True))
+
+    ops_by_id = dispatch_context.ops_by_id
+    hard = judge()
+    if not any(violation.kind in _CURED_BY_A_LATER_START for violation in hard):
+        return dict(_NOTHING_MOVED), hard
+    report = stabilize_temporal_consistency(
+        assignments,
+        ops_by_id=ops_by_id,
+        setup_minutes=dispatch_context.setup_minutes,
+        max_passes=stabilization_pass_budget(
+            ops_by_id=ops_by_id, assigned_op_ids={row.operation_id for row in assignments}
+        ),
+        immutable_op_ids=sealed_op_ids,
+        horizon_end=problem.planning_horizon_end,
+        dispatch_context=dispatch_context,
+    )
+    return report, judge()
+
+
+def finalize_rhc_claim_status(
+    *,
+    hard: list[FeasibilityViolation],
     scheduled_count: int,
     total_ops: int,
     stabilization: dict[str, int],
@@ -878,9 +929,6 @@ def finalize_rhc_claim_status(
     converged inside its pass cap.
     """
 
-    from synaps.solvers.feasibility_checker import FeasibilityChecker, proven_hard_violations
-
-    hard = proven_hard_violations(FeasibilityChecker().check(problem, assignments, exhaustive=True))
     converged = int(stabilization.get("converged", 1)) == 1
     feasible = scheduled_count == total_ops and not hard and converged
     extra = {

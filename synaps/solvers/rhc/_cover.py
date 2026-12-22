@@ -25,14 +25,17 @@ from datetime import datetime, timedelta
 from heapq import heapify, heappop, heappush
 from typing import TYPE_CHECKING, Any
 
-from synaps.accelerators import compute_atcs_log_score, resource_capacity_window_is_feasible
-from synaps.calendar import delay_start_to_open_shift, work_centers_have_calendar
+from synaps.accelerators import compute_atcs_log_score
 from synaps.model import Assignment
 from synaps.solvers._dispatch_support import (
     APPEND_GAP_SCAN_MIN_OPS,
     MachineIndex,
+    changeover,
+    earliest_legal_occupancy,
     find_earliest_feasible_slot,
+    machine_sequence_is_legal_without,
     operation_has_hard_windows,
+    position_of,
 )
 from synaps.solvers._time_windows import (
     operation_earliest_offset_minutes,
@@ -44,7 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
     from uuid import UUID
 
-    from synaps.model import Operation
+    from synaps.model import Operation, Order
     from synaps.solvers._dispatch_support import DispatchContext, SlotCandidate
 
     _CoverReadyKey = float | tuple[float, str]
@@ -156,6 +159,7 @@ def _cover_placement_floor(
     pred_end: float,
     op_earliest: Mapping[UUID, float],
     horizon_start: datetime,
+    order: Order | None = None,
 ) -> float:
     """Ready floor: actual pred end plus the published window, not chain-LB.
 
@@ -163,11 +167,12 @@ def _cover_placement_floor(
     ``pred.earliest + p_min`` into successor earliest. When that p_min is
     larger than the grain actually placed, the successor floor sits past
     ``pred_end`` and closes an 8 h night that still had slack. Windowed
-    cover uses the published window and the realized predecessor end.
+    cover uses the published window, the release of the order and the
+    realized predecessor end.
     """
 
     if operation_has_hard_windows(op):
-        return max(pred_end, operation_earliest_offset_minutes(op, None, horizon_start))
+        return max(pred_end, operation_earliest_offset_minutes(op, order, horizon_start))
     return max(pred_end, op_earliest.get(op.id, 0.0))
 
 
@@ -325,6 +330,7 @@ def _place_ready_ops_once(
                 pred_end=pred_end,
                 op_earliest=op_earliest,
                 horizon_start=horizon_start,
+                order=dispatch_context.orders_by_id.get(op.order_id),
             ),
             horizon_minutes=horizon_minutes,
             machine_index=machine_index,
@@ -347,73 +353,6 @@ def _place_ready_ops_once(
         machine_index.add(assignment)
         placed += 1
     return still, placed, clipped, False
-
-
-def _tail_start_and_setup(
-    *,
-    last_end: float,
-    last_state: UUID | None,
-    op_state: UUID,
-    work_center_id: UUID,
-    earliest_start: float,
-    setup_minutes: Mapping[tuple[UUID, UUID, UUID], int],
-) -> tuple[float, int]:
-    setup = 0
-    if last_state is not None:
-        setup = int(setup_minutes.get((work_center_id, last_state, op_state), 0))
-    return max(earliest_start, last_end + setup), setup
-
-
-def _delay_start_for_aux(
-    *,
-    start: float,
-    duration: float,
-    setup: int,
-    requirements: Sequence[Any],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
-    resources_by_id: Mapping[UUID, Any],
-    horizon_minutes: float,
-) -> float | None:
-    """Bump a tail start until aux pools fit, or None if the horizon is exceeded."""
-
-    if not requirements:
-        return start if start + duration <= horizon_minutes + 1e-9 else None
-    for _ in range(256):
-        end = start + duration
-        if end > horizon_minutes + 1e-9:
-            return None
-        aux_start = start - setup
-        blocked_until = start
-        feasible = True
-        for requirement in requirements:
-            resource = resources_by_id.get(requirement.aux_resource_id)
-            if resource is None:
-                continue
-            windows = aux_windows.get(requirement.aux_resource_id, [])
-            if resource_capacity_window_is_feasible(
-                window_starts=[window[0] for window in windows],
-                window_ends=[window[1] for window in windows],
-                window_quantities=[window[2] for window in windows],
-                candidate_start=aux_start,
-                candidate_end=end,
-                requested_quantity=int(requirement.quantity_needed),
-                pool_size=int(resource.pool_size),
-            ):
-                continue
-            feasible = False
-            overlap_ends = [
-                window[1]
-                for window in windows
-                if window[0] < end + 1e-9 and window[1] > aux_start - 1e-9
-            ]
-            if overlap_ends:
-                blocked_until = max(blocked_until, min(overlap_ends))
-        if feasible:
-            return start
-        if blocked_until <= start + 1e-9:
-            return None
-        start = blocked_until
-    return None
 
 
 def place_operations_list_schedule(
@@ -493,18 +432,18 @@ def _place_operations_list_schedule_python(
         operations,
         op_earliest,
         scheduled_ids,
+        orders_by_id=dispatch_context.orders_by_id,
         horizon_start=horizon_start,
         cover_ready_rule=cover_ready_rule,
     )
-    tails, aux_windows = _seed_list_schedule_state(
-        assignments, dispatch_context, default_wc_ids, horizon_start
-    )
+    machine_index = MachineIndex(dispatch_context)
+    machine_index.extend(assignments)
+    tails = _machine_tails(machine_index, dispatch_context)
     homes = _build_window_family_homes(operations, dispatch_context, default_wc_ids)
     stats = _run_python_cover_loop(
         heap=heap,
         successors=successors,
         tails=tails,
-        aux_windows=aux_windows,
         operations=operations,
         dispatch_context=dispatch_context,
         assignments=assignments,
@@ -519,6 +458,7 @@ def _place_operations_list_schedule_python(
         order_priority_by_id=order_priority_by_id,
         cover_atcs_floor_window=cover_atcs_floor_window,
         cover_atcs_exhaust_window=cover_atcs_exhaust_window,
+        machine_index=machine_index,
         window_family_homes=homes,
     )
     extra_placed, extra_gap = _recover_windowed_leftovers(
@@ -528,11 +468,11 @@ def _place_operations_list_schedule_python(
         assignment_by_op=assignment_by_op,
         scheduled_ids=scheduled_ids,
         tails=tails,
-        aux_windows=aux_windows,
         op_earliest=op_earliest,
         default_wc_ids=default_wc_ids,
         horizon_start=horizon_start,
         horizon_minutes=horizon_minutes,
+        machine_index=machine_index,
         window_family_homes=homes,
         cover_atcs_exhaust_window=cover_atcs_exhaust_window,
     )
@@ -553,11 +493,11 @@ def _recover_windowed_leftovers(
     assignment_by_op: dict[UUID, Assignment],
     scheduled_ids: set[UUID],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     op_earliest: Mapping[UUID, float],
     default_wc_ids: Sequence[UUID],
     horizon_start: datetime,
     horizon_minutes: float,
+    machine_index: MachineIndex,
     window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None,
     cover_atcs_exhaust_window: float,
 ) -> tuple[int, int]:
@@ -568,11 +508,11 @@ def _recover_windowed_leftovers(
         assignment_by_op=assignment_by_op,
         scheduled_ids=scheduled_ids,
         tails=tails,
-        aux_windows=aux_windows,
         op_earliest=op_earliest,
         default_wc_ids=default_wc_ids,
         horizon_start=horizon_start,
         horizon_minutes=horizon_minutes,
+        machine_index=machine_index,
         window_family_homes=window_family_homes,
         cover_atcs_exhaust_window=cover_atcs_exhaust_window,
     )
@@ -586,6 +526,7 @@ def _recover_windowed_leftovers(
         default_wc_ids=default_wc_ids,
         horizon_start=horizon_start,
         horizon_minutes=horizon_minutes,
+        machine_index=machine_index,
         window_family_homes=window_family_homes,
         cover_atcs_exhaust_window=cover_atcs_exhaust_window,
     )
@@ -600,11 +541,11 @@ def _retry_windowed_leftovers(
     assignment_by_op: dict[UUID, Assignment],
     scheduled_ids: set[UUID],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     op_earliest: Mapping[UUID, float],
     default_wc_ids: Sequence[UUID],
     horizon_start: datetime,
     horizon_minutes: float,
+    machine_index: MachineIndex,
     window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None,
     cover_atcs_exhaust_window: float,
 ) -> tuple[int, int]:
@@ -617,11 +558,11 @@ def _retry_windowed_leftovers(
         assignment_by_op=assignment_by_op,
         scheduled_ids=scheduled_ids,
         tails=tails,
-        aux_windows=aux_windows,
         op_earliest=op_earliest,
         default_wc_ids=default_wc_ids,
         horizon_start=horizon_start,
         horizon_minutes=horizon_minutes,
+        machine_index=machine_index,
         window_family_homes=window_family_homes,
         cover_atcs_exhaust_window=cover_atcs_exhaust_window,
         reserve_foreign=True,
@@ -633,11 +574,11 @@ def _retry_windowed_leftovers(
         assignment_by_op=assignment_by_op,
         scheduled_ids=scheduled_ids,
         tails=tails,
-        aux_windows=aux_windows,
         op_earliest=op_earliest,
         default_wc_ids=default_wc_ids,
         horizon_start=horizon_start,
         horizon_minutes=horizon_minutes,
+        machine_index=machine_index,
         window_family_homes=window_family_homes,
         cover_atcs_exhaust_window=cover_atcs_exhaust_window,
         reserve_foreign=False,
@@ -653,23 +594,22 @@ def _retry_windowed_leftover_wave(
     assignment_by_op: dict[UUID, Assignment],
     scheduled_ids: set[UUID],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     op_earliest: Mapping[UUID, float],
     default_wc_ids: Sequence[UUID],
     horizon_start: datetime,
     horizon_minutes: float,
+    machine_index: MachineIndex,
     window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None,
     cover_atcs_exhaust_window: float,
     reserve_foreign: bool,
 ) -> tuple[int, int]:
     """One leftover pass. Reserve keeps steal off a home that still has residents."""
 
-    machine_index = MachineIndex(dispatch_context)
-    machine_index.extend(assignments)
     extra_placed = extra_gap = 0
     pending = [
         op for op in operations if op.id not in scheduled_ids and operation_has_hard_windows(op)
     ]
+    remaining = _remaining_family_counts(operations, scheduled_ids)
     for _ in range(len(pending) + 1):
         progress = 0
         for op in pending:
@@ -681,7 +621,6 @@ def _retry_windowed_leftover_wave(
             if op.predecessor_op_id:
                 pred_asg = assignment_by_op[op.predecessor_op_id]
                 pred_end = (pred_asg.end_time - horizon_start).total_seconds() / 60.0
-            remaining = _remaining_family_counts(operations, scheduled_ids)
             reserved = (
                 _foreign_homes_to_reserve(op, window_family_homes, remaining)
                 if reserve_foreign
@@ -694,13 +633,13 @@ def _retry_windowed_leftover_wave(
                     pred_end=pred_end,
                     op_earliest=op_earliest,
                     horizon_start=horizon_start,
+                    order=dispatch_context.orders_by_id.get(op.order_id),
                 ),
                 dispatch_context=dispatch_context,
                 assignments=assignments,
                 assignment_by_op=assignment_by_op,
                 scheduled_ids=scheduled_ids,
                 tails=tails,
-                aux_windows=aux_windows,
                 default_wc_ids=default_wc_ids,
                 horizon_start=horizon_start,
                 horizon_minutes=horizon_minutes,
@@ -712,23 +651,13 @@ def _retry_windowed_leftover_wave(
             )
             if not placed_one:
                 continue
+            _note_family_scheduled(op, remaining)
             extra_placed += 1
             extra_gap += int(inserted)
             progress += 1
         if progress == 0:
             break
     return extra_placed, extra_gap
-
-
-def _pop_cover_assignment(
-    assignment: Assignment,
-    assignments: list[Assignment],
-    assignment_by_op: dict[UUID, Assignment],
-    scheduled_ids: set[UUID],
-) -> None:
-    assignments.remove(assignment)
-    del assignment_by_op[assignment.operation_id]
-    scheduled_ids.discard(assignment.operation_id)
 
 
 def _eject_windowed_leftovers(
@@ -742,36 +671,111 @@ def _eject_windowed_leftovers(
     default_wc_ids: Sequence[UUID],
     horizon_start: datetime,
     horizon_minutes: float,
+    machine_index: MachineIndex,
     window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None,
     cover_atcs_exhaust_window: float,
 ) -> tuple[int, int]:
     """Eject a blocking tail so a windowed leftover and the victim both re-place."""
 
-    extra_placed = extra_gap = 0
     pending = [
         op for op in operations if op.id not in scheduled_ids and operation_has_hard_windows(op)
     ]
-    for op in pending:
-        if op.id in scheduled_ids:
-            continue
-        if op.predecessor_op_id and op.predecessor_op_id not in scheduled_ids:
-            continue
-        gained = _eject_one_windowed_leftover(
-            op,
+    successors: dict[UUID, list[UUID]] = defaultdict(list)
+    for op in operations:
+        if op.predecessor_op_id:
+            successors[op.predecessor_op_id].append(op.id)
+
+    def place(op: Operation) -> bool:
+        """Append or insert ``op`` ahead of the successors that are placed already."""
+        starts = [
+            (assignment_by_op[successor].start_time - horizon_start).total_seconds() / 60.0
+            for successor in successors.get(op.id, ())
+            if successor in assignment_by_op
+        ]
+        placed, _, _ = _place_ready_list_operation(
+            op=op,
+            floor=_cover_placement_floor(
+                op,
+                pred_end=_pred_end_minutes(op, assignment_by_op, horizon_start),
+                op_earliest=op_earliest,
+                horizon_start=horizon_start,
+                order=dispatch_context.orders_by_id.get(op.order_id),
+            ),
             dispatch_context=dispatch_context,
             assignments=assignments,
             assignment_by_op=assignment_by_op,
             scheduled_ids=scheduled_ids,
-            op_earliest=op_earliest,
+            tails=_machine_tails(machine_index, dispatch_context),
             default_wc_ids=default_wc_ids,
             horizon_start=horizon_start,
-            horizon_minutes=horizon_minutes,
-            window_family_homes=window_family_homes,
+            horizon_minutes=min([horizon_minutes, *starts]),
+            allow_gap=True,
             cover_atcs_exhaust_window=cover_atcs_exhaust_window,
+            machine_index=machine_index,
+            window_family_homes=window_family_homes,
         )
-        extra_placed += int(gained)
-        extra_gap += int(gained)
-    return extra_placed, extra_gap
+        return placed
+
+    gained = 0
+    plan = (machine_index, assignments, assignment_by_op, scheduled_ids)
+    for op in pending:
+        if op.predecessor_op_id and op.predecessor_op_id not in scheduled_ids:
+            continue
+        for victim in _ejection_victims(op, assignments, default_wc_ids):
+            if not machine_sequence_is_legal_without(dispatch_context, machine_index, victim):
+                continue
+            _take_out(victim, *plan)
+            if place(op):
+                if place(dispatch_context.ops_by_id[victim.operation_id]):
+                    gained += 1
+                    break
+                _take_out(assignment_by_op[op.id], *plan)
+            _put_back(victim, *plan)
+    return gained, gained
+
+
+def _take_out(
+    assignment: Assignment,
+    machine_index: MachineIndex,
+    assignments: list[Assignment],
+    assignment_by_op: dict[UUID, Assignment],
+    scheduled_ids: set[UUID],
+) -> None:
+    machine_index.remove(assignment)
+    del assignments[position_of(assignment, assignments)]
+    del assignment_by_op[assignment.operation_id]
+    scheduled_ids.discard(assignment.operation_id)
+
+
+def _put_back(
+    assignment: Assignment,
+    machine_index: MachineIndex,
+    assignments: list[Assignment],
+    assignment_by_op: dict[UUID, Assignment],
+    scheduled_ids: set[UUID],
+) -> None:
+    machine_index.add(assignment)
+    assignments.append(assignment)
+    assignment_by_op[assignment.operation_id] = assignment
+    scheduled_ids.add(assignment.operation_id)
+
+
+def _ejection_victims(
+    op: Operation, assignments: Sequence[Assignment], default_wc_ids: Sequence[UUID]
+) -> list[Assignment]:
+    """The last dozen operations that start inside the window of ``op``."""
+    if op.earliest_start is None or op.latest_finish is None:
+        return []
+    eligible = set(op.eligible_wc_ids or default_wc_ids)
+    victims = [
+        row
+        for row in assignments
+        if row.work_center_id in eligible
+        and op.earliest_start <= row.start_time < op.latest_finish
+        and row.operation_id != op.predecessor_op_id
+    ]
+    victims.sort(key=lambda row: row.start_time, reverse=True)
+    return victims[:12]
 
 
 def _pred_end_minutes(
@@ -787,117 +791,11 @@ def _pred_end_minutes(
     return (pred_asg.end_time - horizon_start).total_seconds() / 60.0
 
 
-def _place_windowed_with_rebuild(
-    op: Operation,
-    *,
-    dispatch_context: DispatchContext,
-    assignments: list[Assignment],
-    assignment_by_op: dict[UUID, Assignment],
-    scheduled_ids: set[UUID],
-    default_wc_ids: Sequence[UUID],
-    horizon_start: datetime,
-    horizon_minutes: float,
-    op_earliest: Mapping[UUID, float],
-    window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None,
-    cover_atcs_exhaust_window: float,
-) -> bool:
-    tails, aux_windows = _seed_list_schedule_state(
-        assignments, dispatch_context, default_wc_ids, horizon_start
-    )
-    index = MachineIndex(dispatch_context)
-    index.extend(assignments)
-    placed, _, _ = _place_ready_list_operation(
-        op=op,
-        floor=_cover_placement_floor(
-            op,
-            pred_end=_pred_end_minutes(op, assignment_by_op, horizon_start),
-            op_earliest=op_earliest,
-            horizon_start=horizon_start,
-        ),
-        dispatch_context=dispatch_context,
-        assignments=assignments,
-        assignment_by_op=assignment_by_op,
-        scheduled_ids=scheduled_ids,
-        tails=tails,
-        aux_windows=aux_windows,
-        default_wc_ids=default_wc_ids,
-        horizon_start=horizon_start,
-        horizon_minutes=horizon_minutes,
-        allow_gap=True,
-        cover_atcs_exhaust_window=cover_atcs_exhaust_window,
-        machine_index=index,
-        window_family_homes=window_family_homes,
-    )
-    return placed
-
-
-def _eject_one_windowed_leftover(
-    op: Operation,
-    *,
-    dispatch_context: DispatchContext,
-    assignments: list[Assignment],
-    assignment_by_op: dict[UUID, Assignment],
-    scheduled_ids: set[UUID],
-    op_earliest: Mapping[UUID, float],
-    default_wc_ids: Sequence[UUID],
-    horizon_start: datetime,
-    horizon_minutes: float,
-    window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None,
-    cover_atcs_exhaust_window: float,
-) -> bool:
-    if op.earliest_start is None or op.latest_finish is None:
-        return False
-    eligible = set(op.eligible_wc_ids or default_wc_ids)
-    victims = [
-        row
-        for row in assignments
-        if row.work_center_id in eligible
-        and op.earliest_start <= row.start_time < op.latest_finish
-        and row.operation_id != op.predecessor_op_id
-    ]
-    victims.sort(key=lambda row: row.start_time, reverse=True)
-
-    def place(target: Operation) -> bool:
-        return _place_windowed_with_rebuild(
-            target,
-            dispatch_context=dispatch_context,
-            assignments=assignments,
-            assignment_by_op=assignment_by_op,
-            scheduled_ids=scheduled_ids,
-            default_wc_ids=default_wc_ids,
-            horizon_start=horizon_start,
-            horizon_minutes=horizon_minutes,
-            op_earliest=op_earliest,
-            window_family_homes=window_family_homes,
-            cover_atcs_exhaust_window=cover_atcs_exhaust_window,
-        )
-
-    for victim in victims[:12]:
-        victim_op = dispatch_context.ops_by_id.get(victim.operation_id)
-        if victim_op is None:
-            continue
-        _pop_cover_assignment(victim, assignments, assignment_by_op, scheduled_ids)
-        if not place(op):
-            assignments.append(victim)
-            assignment_by_op[victim.operation_id] = victim
-            scheduled_ids.add(victim.operation_id)
-            continue
-        if place(victim_op):
-            return True
-        leftover_asg = assignment_by_op[op.id]
-        _pop_cover_assignment(leftover_asg, assignments, assignment_by_op, scheduled_ids)
-        assignments.append(victim)
-        assignment_by_op[victim.operation_id] = victim
-        scheduled_ids.add(victim.operation_id)
-    return False
-
-
 def _run_python_cover_loop(
     *,
     heap: list[_CoverHeapItem],
     successors: dict[UUID, list[Operation]],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     operations: Sequence[Operation],
     dispatch_context: DispatchContext,
     assignments: list[Assignment],
@@ -912,12 +810,12 @@ def _run_python_cover_loop(
     order_priority_by_id: Mapping[UUID, int] | None,
     cover_atcs_floor_window: float,
     cover_atcs_exhaust_window: float,
+    machine_index: MachineIndex,
     window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None = None,
 ) -> GreedyCoverStats:
     clipped = placed = gap_inserted = gap_attempts = 0
     time_limited = False
     ops_by_id = dispatch_context.ops_by_id
-    machine_index = _ensure_list_schedule_index(None, dispatch_context, assignments)
     remaining = _remaining_family_counts(operations, scheduled_ids)
     while heap:
         if deadline_exceeded is not None and deadline_exceeded():
@@ -945,7 +843,6 @@ def _run_python_cover_loop(
             assignment_by_op=assignment_by_op,
             scheduled_ids=scheduled_ids,
             tails=tails,
-            aux_windows=aux_windows,
             successors=successors,
             heap=heap,
             horizon_start=horizon_start,
@@ -983,7 +880,6 @@ def _place_cover_heap_item(
     assignment_by_op: dict[UUID, Assignment],
     scheduled_ids: set[UUID],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     successors: dict[UUID, list[Operation]],
     heap: list[_CoverHeapItem],
     horizon_start: datetime,
@@ -1014,13 +910,13 @@ def _place_cover_heap_item(
             pred_end=pred_end,
             op_earliest=op_earliest,
             horizon_start=horizon_start,
+            order=dispatch_context.orders_by_id.get(op.order_id),
         ),
         dispatch_context=dispatch_context,
         assignments=assignments,
         assignment_by_op=assignment_by_op,
         scheduled_ids=scheduled_ids,
         tails=tails,
-        aux_windows=aux_windows,
         default_wc_ids=default_wc_ids,
         horizon_start=horizon_start,
         horizon_minutes=horizon_minutes,
@@ -1040,6 +936,7 @@ def _place_cover_heap_item(
         successors[op.id],
         end=end,
         op_earliest=op_earliest,
+        orders_by_id=dispatch_context.orders_by_id,
         as_list=cover_ready_rule == "atcs",
         horizon_start=horizon_start,
         cover_ready_rule=cover_ready_rule,
@@ -1053,6 +950,7 @@ def _enqueue_cover_successors(
     *,
     end: float,
     op_earliest: Mapping[UUID, float],
+    orders_by_id: Mapping[UUID, Order],
     as_list: bool,
     horizon_start: datetime,
     cover_ready_rule: str,
@@ -1063,6 +961,7 @@ def _enqueue_cover_successors(
             pred_end=end,
             op_earliest=op_earliest,
             horizon_start=horizon_start,
+            order=orders_by_id.get(succ.order_id),
         )
         item = (
             _cover_ready_sort_key(
@@ -1079,17 +978,6 @@ def _enqueue_cover_successors(
             heap.append(item)
         else:
             heappush(heap, item)
-
-
-def _ensure_list_schedule_index(
-    machine_index: MachineIndex | None,
-    dispatch_context: DispatchContext,
-    assignments: list[Assignment],
-) -> MachineIndex:
-    if machine_index is None:
-        machine_index = MachineIndex(dispatch_context)
-        machine_index.extend(assignments)
-    return machine_index
 
 
 def _list_schedule_eligible_wcs(
@@ -1255,23 +1143,22 @@ def _try_tail_or_gap_slot(
     dispatch_context: DispatchContext,
     assignments: list[Assignment],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     floor: float,
     default_wc_ids: Sequence[UUID],
     horizon_minutes: float,
     allow_gap: bool,
     cover_atcs_exhaust_window: float,
-    machine_index: MachineIndex | None,
+    machine_index: MachineIndex,
     window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None,
     eligible_wcs: Sequence[UUID],
-) -> tuple[tuple[float, float, int, UUID, list[UUID]] | None, bool, MachineIndex | None]:
+) -> tuple[tuple[float, float, int, UUID, list[UUID]] | None, bool]:
     if not eligible_wcs:
-        return None, False, machine_index
+        return None, False
     tail = _best_list_schedule_slot(
         op=op,
         dispatch_context=dispatch_context,
         tails=tails,
-        aux_windows=aux_windows,
+        machine_index=machine_index,
         floor=floor,
         default_wc_ids=default_wc_ids,
         horizon_minutes=horizon_minutes,
@@ -1281,13 +1168,12 @@ def _try_tail_or_gap_slot(
     )
     windowed = operation_has_hard_windows(op)
     if not allow_gap or (tail is not None and not windowed):
-        return tail, False, machine_index
-    index = _ensure_list_schedule_index(machine_index, dispatch_context, assignments)
+        return tail, False
     gap = _best_gap_cover_slot(
         op=op,
         dispatch_context=dispatch_context,
         assignments=assignments,
-        machine_index=index,
+        machine_index=machine_index,
         floor=floor,
         default_wc_ids=default_wc_ids,
         horizon_minutes=horizon_minutes,
@@ -1296,9 +1182,8 @@ def _try_tail_or_gap_slot(
         cover_atcs_exhaust_window=cover_atcs_exhaust_window,
     )
     if not windowed:
-        return gap, gap is not None, index
-    slot, inserted = _earlier_same_machine_gap(tail, gap)
-    return slot, inserted, index
+        return gap, gap is not None
+    return _earlier_same_machine_gap(tail, gap)
 
 
 def _place_ready_list_operation(
@@ -1310,13 +1195,12 @@ def _place_ready_list_operation(
     assignment_by_op: dict[UUID, Assignment],
     scheduled_ids: set[UUID],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     default_wc_ids: Sequence[UUID],
     horizon_start: datetime,
     horizon_minutes: float,
+    machine_index: MachineIndex,
     allow_gap: bool = True,
     cover_atcs_exhaust_window: float = 0.0,
-    machine_index: MachineIndex | None = None,
     window_family_homes: Mapping[tuple[object, UUID], Sequence[UUID]] | None = None,
     reserved_foreign_wcs: Collection[UUID] = (),
 ) -> tuple[bool, bool, float]:
@@ -1340,12 +1224,11 @@ def _place_ready_list_operation(
         eligible = _list_schedule_eligible_wcs(op, default_wc_ids, restrict)
         if restrict is None and blocked:
             eligible = [wc_id for wc_id in eligible if wc_id not in blocked]
-        slot, inserted, machine_index = _try_tail_or_gap_slot(
+        slot, inserted = _try_tail_or_gap_slot(
             op=op,
             dispatch_context=dispatch_context,
             assignments=assignments,
             tails=tails,
-            aux_windows=aux_windows,
             floor=floor,
             default_wc_ids=default_wc_ids,
             horizon_minutes=horizon_minutes,
@@ -1372,7 +1255,6 @@ def _place_ready_list_operation(
         assignment_by_op=assignment_by_op,
         scheduled_ids=scheduled_ids,
         tails=tails,
-        aux_windows=aux_windows,
         horizon_start=horizon_start,
         machine_index=machine_index,
     )
@@ -1384,6 +1266,7 @@ def _ready_heap(
     op_earliest: Mapping[UUID, float],
     scheduled_ids: set[UUID] | None = None,
     *,
+    orders_by_id: Mapping[UUID, Order],
     horizon_start: datetime,
     cover_ready_rule: str = "fifo",
 ) -> tuple[list[_CoverHeapItem], dict[UUID, list[Operation]]]:
@@ -1404,6 +1287,7 @@ def _ready_heap(
             pred_end=0.0,
             op_earliest=op_earliest,
             horizon_start=horizon_start,
+            order=orders_by_id.get(op.order_id),
         )
         heappush(
             heap,
@@ -1422,30 +1306,11 @@ def _ready_heap(
     return heap, successors
 
 
-def _seed_list_schedule_state(
-    assignments: Sequence[Assignment],
-    dispatch_context: DispatchContext,
-    default_wc_ids: Sequence[UUID],
-    horizon_start: datetime,
-) -> tuple[dict[UUID, tuple[float, UUID | None]], dict[UUID, list[tuple[float, float, int]]]]:
-    tails: dict[UUID, tuple[float, UUID | None]] = dict.fromkeys(default_wc_ids, (0.0, None))
-    aux_windows: dict[UUID, list[tuple[float, float, int]]] = {}
-    for assignment in assignments:
-        end = (assignment.end_time - horizon_start).total_seconds() / 60.0
-        start = (assignment.start_time - horizon_start).total_seconds() / 60.0
-        last_end, _state = tails.get(assignment.work_center_id, (0.0, None))
-        operation = dispatch_context.ops_by_id.get(assignment.operation_id)
-        if end + 1e-9 >= last_end:
-            tails[assignment.work_center_id] = (
-                end,
-                operation.state_id if operation is not None else None,
-            )
-        aux_start = start - float(assignment.setup_minutes)
-        for requirement in dispatch_context.requirements_by_op.get(assignment.operation_id, []):
-            aux_windows.setdefault(requirement.aux_resource_id, []).append(
-                (aux_start, end, int(requirement.quantity_needed))
-            )
-    return tails, aux_windows
+def _machine_tails(
+    machine_index: MachineIndex, dispatch_context: DispatchContext
+) -> dict[UUID, tuple[float, UUID | None]]:
+    """End of the last operation on every machine and the state it left."""
+    return {wc_id: machine_index.tail(wc_id) for wc_id in dispatch_context.wc_by_id}
 
 
 def _windowed_op_has_direct_tail(
@@ -1918,9 +1783,8 @@ def _commit_list_schedule_assignment(
     assignment_by_op: dict[UUID, Assignment],
     scheduled_ids: set[UUID],
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
     horizon_start: datetime,
-    machine_index: MachineIndex | None = None,
+    machine_index: MachineIndex,
 ) -> Assignment:
     assignment = Assignment(
         operation_id=op.id,
@@ -1936,43 +1800,15 @@ def _commit_list_schedule_assignment(
     last_end, _last_state = tails.get(wc_id, (0.0, None))
     if end + 1e-9 >= last_end:
         tails[wc_id] = (end, op.state_id)
-    aux_start = start - setup
-    for requirement in dispatch_context.requirements_by_op.get(op.id, []):
-        aux_windows.setdefault(requirement.aux_resource_id, []).append(
-            (aux_start, end, int(requirement.quantity_needed))
-        )
-    if machine_index is not None:
-        machine_index.add(assignment)
+    machine_index.add(assignment)
     return assignment
-
-
-def _calendar_shift_tail_start(
-    work_center: Any,
-    *,
-    start: float,
-    setup: int,
-    duration: float,
-    horizon_start: datetime,
-) -> float | None:
-    if not work_center.calendar:
-        return start
-    occupancy_earliest = start - float(setup)
-    cal_occupancy = delay_start_to_open_shift(
-        occupancy_earliest,
-        duration + float(setup),
-        work_center.calendar,
-        horizon_start,
-    )
-    if cal_occupancy is None:
-        return None
-    return cal_occupancy + float(setup)
 
 
 def _best_list_schedule_slot(
     op: Operation,
     dispatch_context: DispatchContext,
     tails: dict[UUID, tuple[float, UUID | None]],
-    aux_windows: dict[UUID, list[tuple[float, float, int]]],
+    machine_index: MachineIndex,
     floor: float,
     default_wc_ids: Sequence[UUID],
     horizon_minutes: float,
@@ -1983,8 +1819,13 @@ def _best_list_schedule_slot(
     """Return (start, end, setup, wc_id, aux_ids). Exhaust prefers setup 0."""
 
     eligible = _list_schedule_eligible_wcs(op, default_wc_ids, eligible_wcs)
-    requirements = dispatch_context.requirements_by_op.get(op.id, [])
-    aux_ids = [requirement.aux_resource_id for requirement in requirements]
+    aux_ids = [
+        requirement.aux_resource_id
+        for requirement in dispatch_context.requirements_by_op.get(op.id, [])
+    ]
+    held_by_others = machine_index.get_resource_windows(set(aux_ids))
+    latest = operation_latest_finish_offset_minutes(op, dispatch_context.horizon_start)
+    end_limit = horizon_minutes if latest is None else min(horizon_minutes, latest)
     home_wcs = _family_home_wcs(op, window_family_homes)
     best: tuple[float, float, int, UUID, list[UUID]] | None = None
     best_last_state: UUID | None = None
@@ -1995,38 +1836,19 @@ def _best_list_schedule_slot(
             continue
         duration = float(duration_minutes_for(op, work_center))
         last_end, last_state = tails.get(wc_id, (0.0, None))
-        start, setup = _tail_start_and_setup(
-            last_end=last_end,
-            last_state=last_state,
-            op_state=op.state_id,
-            work_center_id=wc_id,
-            earliest_start=floor,
-            setup_minutes=dispatch_context.setup_minutes,
+        setup, _material = changeover(dispatch_context, wc_id, last_state, op.state_id)
+        begin = earliest_legal_occupancy(
+            dispatch_context,
+            op.id,
+            wc_id,
+            held_by_others,
+            max(last_end, floor - setup),
+            setup + duration,
+            end_limit,
         )
-        shifted = _calendar_shift_tail_start(
-            work_center,
-            start=start,
-            setup=setup,
-            duration=duration,
-            horizon_start=dispatch_context.horizon_start,
-        )
-        if shifted is None:
+        if begin is None:
             continue
-        start = shifted
-        latest = operation_latest_finish_offset_minutes(op, dispatch_context.horizon_start)
-        cap = horizon_minutes if latest is None else min(horizon_minutes, latest)
-        delayed = _delay_start_for_aux(
-            start=start,
-            duration=duration,
-            setup=setup,
-            requirements=requirements,
-            aux_windows=aux_windows,
-            resources_by_id=dispatch_context.resources_by_id,
-            horizon_minutes=cap,
-        )
-        if delayed is None:
-            continue
-        end = delayed + duration
+        end = begin + setup + duration
         if _cover_slot_beats_best(
             op=op,
             last_state=last_state,
@@ -2041,7 +1863,7 @@ def _best_list_schedule_slot(
             best_last_end=best_last_end,
             cover_atcs_exhaust_window=cover_atcs_exhaust_window,
         ):
-            best = (delayed, end, setup, wc_id, aux_ids)
+            best = (begin + setup, end, setup, wc_id, aux_ids)
             best_last_state = last_state
             best_last_end = last_end
     return best
@@ -2136,7 +1958,8 @@ def _pack_list_schedule_native(
     n = len(operations)
     if n == 0 or not default_wc_ids:
         return None
-    idx_to_wc = list(default_wc_ids)
+    # The kernel breaks a tie by machine index, the Python cover by machine id.
+    idx_to_wc = sorted(default_wc_ids, key=str)
     maps: dict[str, Any] = {
         "wc": {wc_id: idx for idx, wc_id in enumerate(idx_to_wc)},
         "op": {op.id: i for i, op in enumerate(operations)},
@@ -2159,27 +1982,27 @@ def _pack_list_schedule_native(
         [int(resource.pool_size) for resource in dispatch_context.resources_by_id.values()],
         dtype=np.int32,
     )
-    sdst = _sdst_flat_from_context(
+    sdst = _changeover_flat(
         dispatch_context.setup_minutes, maps["wc"], maps["state"], n_wc, n_states
     )
     arrays = _native_cover_array_dict(
         rows, uuid_rank, speeds, pools, n_wc, n_states, horizon_minutes, sdst
     )
+    arrays["exhaust_window"] = float(max(0.0, cover_atcs_exhaust_window))
     if cover_ready_rule == "atcs":
         arrays["ready_rule"] = 1
         arrays["weights"] = np.array(
             [float((order_priority_by_id or {}).get(op.order_id, 1)) for op in operations],
             dtype=np.float64,
         )
-        arrays["material_loss"] = np.array(
-            [float(getattr(op, "material_loss", 0.0) or 0.0) for op in operations],
-            dtype=np.float64,
+        arrays["material_loss"] = _changeover_flat(
+            dispatch_context.material_loss, maps["wc"], maps["state"], n_wc, n_states
         )
         arrays["floor_window"] = float(max(0.0, cover_atcs_floor_window))
-        arrays["exhaust_window"] = float(max(0.0, cover_atcs_exhaust_window))
-    calendars = _pack_native_calendars(dispatch_context, idx_to_wc)
-    if calendars is not None:
-        arrays.update(calendars)
+    arrays.update(_pack_native_shifts("calendar", dispatch_context.machine_shifts, idx_to_wc))
+    arrays.update(
+        _pack_native_shifts("aux_calendar", dispatch_context.resource_shifts, list(maps["aux"]))
+    )
     return arrays, idx_to_wc
 
 
@@ -2239,54 +2062,49 @@ def _fill_native_cover_rows(
     return id_strings
 
 
-def _sdst_flat_from_context(
-    setup_minutes: Mapping[Any, int],
+def _changeover_flat(
+    changeovers: Mapping[Any, float],
     wc_id_to_idx: Mapping[Any, int],
     state_to_idx: Mapping[Any, int],
     n_wc: int,
     n_states: int,
 ) -> Any:
+    """Setup minutes or material losses as a machine x from x to array."""
+
     import numpy as np
 
-    sdst = np.zeros(n_wc * n_states * n_states, dtype=np.float64)
-    for (wc_id, from_state, to_state), minutes in setup_minutes.items():
+    flat = np.zeros(n_wc * n_states * n_states, dtype=np.float64)
+    for (wc_id, from_state, to_state), amount in changeovers.items():
         wi = wc_id_to_idx.get(wc_id)
         fi = state_to_idx.get(from_state)
         ti = state_to_idx.get(to_state)
         if wi is None or fi is None or ti is None:
             continue
-        sdst[wi * n_states * n_states + fi * n_states + ti] = float(minutes)
-    return sdst
+        flat[wi * n_states * n_states + fi * n_states + ti] = float(amount)
+    return flat
 
 
-def _pack_native_calendars(
-    dispatch_context: DispatchContext,
-    idx_to_wc: Sequence[Any],
-) -> dict[str, Any] | None:
-    """CSR shift spans per machine. None means every work center is 24/7."""
+def _pack_native_shifts(
+    prefix: str,
+    shifts: Mapping[Any, Sequence[tuple[int, int]]],
+    owners: Sequence[Any],
+) -> dict[str, Any]:
+    """CSR shift spans of the owners; nothing when none publishes a calendar.
+
+    An empty row is 24/7 for the kernel, so an owner that never opens gets a
+    span of no length: no occupancy fits it.
+    """
 
     import numpy as np
 
-    if not work_centers_have_calendar(list(dispatch_context.wc_by_id.values())):
-        return None
-    opens: list[float] = []
-    closes: list[float] = []
-    offsets = [0]
-    horizon_start = dispatch_context.horizon_start
-    for wc_id in idx_to_wc:
-        work_center = dispatch_context.wc_by_id.get(wc_id)
-        calendar = getattr(work_center, "calendar", None) or []
-        for interval in calendar:
-            open_m = (interval.start - horizon_start).total_seconds() / 60.0
-            close_m = (interval.end - horizon_start).total_seconds() / 60.0
-            if close_m > open_m:
-                opens.append(open_m)
-                closes.append(close_m)
-        offsets.append(len(opens))
+    if not shifts:
+        return {}
+    rows = [shifts[owner] or [(0, 0)] if owner in shifts else [] for owner in owners]
+    spans = np.array([span for row in rows for span in row], dtype=np.float64).reshape(-1, 2)
     return {
-        "calendar_offsets": np.asarray(offsets, dtype=np.int64),
-        "calendar_open": np.asarray(opens, dtype=np.float64),
-        "calendar_close": np.asarray(closes, dtype=np.float64),
+        f"{prefix}_offsets": np.cumsum([0, *map(len, rows)], dtype=np.int64),
+        f"{prefix}_open": spans[:, 0],
+        f"{prefix}_close": spans[:, 1],
     }
 
 

@@ -7,17 +7,18 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from ortools.sat.python import cp_model
 
-from synaps.calendar import shift_minute_spans
+from synaps.calendar import open_shift_spans
 from synaps.model import (
     Assignment,
     ObjectiveValues,
     ScheduleProblem,
     ScheduleResult,
+    SolverErrorCategory,
     SolverStatus,
 )
 from synaps.precedence import add_precedence_edge_constraints
@@ -29,6 +30,18 @@ from synaps.solvers._time_windows import (
 from synaps.solvers._virtual_lanes import operation_on_lanes
 from synaps.solvers.coverage_outcome import stamp_honest_coverage
 from synaps.solvers.mode_choice import build_presence_intervals, mode_assignment
+from synaps.timegrain import duration_minutes_for
+
+if TYPE_CHECKING:
+    from synaps.model import OperationMode
+
+#: Setup minutes, scaled material loss and scaled energy by
+#: ``(work_center_id, from_state_id, to_state_id)``.
+_TransitionLookups = tuple[
+    dict[tuple[Any, Any, Any], int],
+    dict[tuple[Any, Any, Any], int],
+    dict[tuple[Any, Any, Any], int],
+]
 
 # N3 (audit v3): time limits are owned by ``time_limit_s`` and may not be set
 # through ``sat_parameters`` — doing so silently defeats the timebox (D3).
@@ -74,86 +87,67 @@ def _add_calendar_shift_literals(
     starts: dict[tuple[Any, Any], Any],
     ends: dict[tuple[Any, Any], Any],
     presences: dict[tuple[Any, Any], Any],
+    mode_choices: Mapping[tuple[Any, Any], Sequence[tuple[OperationMode, Any]]] | None = None,
 ) -> dict[tuple[Any, Any], list[tuple[int, int, Any]]]:
     """Force processing into one published shift. Empty calendar is 24/7.
+
+    The shifts of the machine and of every auxiliary resource the operation
+    holds are chosen independently; an operation with modes holds the resources
+    of the selected mode only. A calendar without one whole open minute leaves
+    no shift to choose, so nothing can use its owner.
 
     Occupancy including setup is tightened on SDST arcs via ``su_start >= open``.
     """
 
     by_pair: dict[tuple[Any, Any], list[tuple[int, int, Any]]] = {}
     horizon_start = problem.planning_horizon_start
+
+    def choose_shift(
+        key: tuple[Any, Any], held: Any, spans: list[tuple[int, int]], prefix: str
+    ) -> None:
+        choices = by_pair.setdefault(key, [])
+        lits: list[Any] = []
+        for index, (open_m, close_m) in enumerate(spans):
+            lit = model.new_bool_var(f"{prefix}_{key[0]}_{key[1]}_{index}")
+            model.add(starts[key] >= open_m).only_enforce_if(lit)
+            model.add(ends[key] <= close_m).only_enforce_if(lit)
+            lits.append(lit)
+            choices.append((open_m, close_m, lit))
+        model.add(sum(lits) == held)
+
     for work_center in problem.work_centers:
-        spans = shift_minute_spans(work_center.calendar, horizon_start)
-        if not spans:
+        spans = open_shift_spans(work_center.calendar, horizon_start)
+        if spans is None:
             continue
         for operation in problem.operations:
             key = (operation.id, work_center.id)
-            presence = presences.get(key)
-            if presence is None:
-                continue
-            start_var = starts[key]
-            end_var = ends[key]
-            lits: list[Any] = []
-            choices: list[tuple[int, int, Any]] = []
-            for index, (open_m, close_m) in enumerate(spans):
-                lit = model.new_bool_var(f"cal_{operation.id}_{work_center.id}_{index}")
-                model.add(start_var >= open_m).only_enforce_if(lit)
-                model.add(end_var <= close_m).only_enforce_if(lit)
-                lits.append(lit)
-                choices.append((open_m, close_m, lit))
-            model.add(sum(lits) == presence)
-            by_pair[key] = choices
-    for key, choices in _add_aux_calendar_shift_literals(
-        model, problem, starts, ends, presences
-    ).items():
-        by_pair.setdefault(key, []).extend(choices)
-    return by_pair
-
-
-def _add_aux_calendar_shift_literals(
-    model: cp_model.CpModel,
-    problem: ScheduleProblem,
-    starts: dict[tuple[Any, Any], Any],
-    ends: dict[tuple[Any, Any], Any],
-    presences: dict[tuple[Any, Any], Any],
-) -> dict[tuple[Any, Any], list[tuple[int, int, Any]]]:
-    """Force an aux-using operation into one published shift of that resource.
-
-    Empty ``AuxiliaryResource.calendar`` stays 24/7. A resource with shifts
-    constrains every machine alternative of each operation that requires it.
-    """
+            if key in presences:
+                choose_shift(key, presences[key], spans, "cal")
 
     required: dict[Any, set[Any]] = {}
     for requirement in problem.aux_requirements:
         required.setdefault(requirement.operation_id, set()).add(requirement.aux_resource_id)
-    by_pair: dict[tuple[Any, Any], list[tuple[int, int, Any]]] = {}
-    horizon_start = problem.planning_horizon_start
     for resource in problem.auxiliary_resources:
-        spans = shift_minute_spans(getattr(resource, "calendar", None) or [], horizon_start)
-        if not spans:
+        spans = open_shift_spans(resource.calendar, horizon_start)
+        if spans is None:
             continue
         for operation in problem.operations:
-            if resource.id not in required.get(operation.id, set()):
-                continue
             for work_center in problem.work_centers:
                 key = (operation.id, work_center.id)
-                presence = presences.get(key)
-                if presence is None:
+                if key not in presences:
                     continue
-                start_var = starts[key]
-                end_var = ends[key]
-                lits: list[Any] = []
-                choices: list[tuple[int, int, Any]] = []
-                for index, (open_m, close_m) in enumerate(spans):
-                    lit = model.new_bool_var(
-                        f"auxcal_{resource.id}_{operation.id}_{work_center.id}_{index}"
-                    )
-                    model.add(start_var >= open_m).only_enforce_if(lit)
-                    model.add(end_var <= close_m).only_enforce_if(lit)
-                    lits.append(lit)
-                    choices.append((open_m, close_m, lit))
-                model.add(sum(lits) == presence)
-                by_pair.setdefault(key, []).extend(choices)
+                if operation.modes:
+                    holding = [
+                        flag
+                        for mode, flag in (mode_choices or {}).get(key, ())
+                        if any(item.aux_resource_id == resource.id for item in mode.requirements)
+                    ]
+                elif resource.id in required.get(operation.id, set()):
+                    holding = [presences[key]]
+                else:
+                    holding = []
+                if holding:
+                    choose_shift(key, sum(holding), spans, f"auxcal_{resource.id}")
     return by_pair
 
 
@@ -293,6 +287,9 @@ def _build_tardiness_terms(
         completion = model.new_int_var(0, horizon, f"completion_{order.id}")
         for operation in order_operations:
             model.add(completion >= selected_ends[operation.id])
+        if not order_operations:
+            # F10: ``objective.evaluate`` lets such an order end with the horizon.
+            model.add(completion == horizon)
 
         due_offset = due_offsets[order.id]
         order_tardiness_ub = max(0, horizon + max(0, -due_offset))
@@ -381,11 +378,7 @@ def _scaled_transition_lookups(
     *,
     material_loss_scale: int,
     energy_kwh_scale: int,
-) -> tuple[
-    dict[tuple[Any, Any, Any], int],
-    dict[tuple[Any, Any, Any], int],
-    dict[tuple[Any, Any, Any], int],
-]:
+) -> _TransitionLookups:
     """Build minute / scaled-material / scaled-energy lookups for circuit arcs."""
     minutes = {
         (e.work_center_id, e.from_state_id, e.to_state_id): e.setup_minutes
@@ -530,319 +523,415 @@ def _apply_sat_parameter_overrides(
 class _SdstTerms:
     """Objective terms and setup intervals collected while building circuits."""
 
-    __slots__ = ("energy", "material", "setup", "setup_intervals_by_op")
+    __slots__ = (
+        "energy",
+        "frozen_setup_intervals_by_op",
+        "material",
+        "sequenced_frozen",
+        "setup",
+        "setup_intervals_by_op",
+    )
 
     def __init__(self) -> None:
         self.setup: list[Any] = []
         self.material: list[Any] = []
         self.energy: list[Any] = []
-        # operation_id -> [(setup_interval, arc_literal)] for aux resource tracking
-        self.setup_intervals_by_op: dict[Any, list[tuple[Any, Any]]] = {}
+        # operation_id -> [(setup_interval, arc_literal, minutes)]
+        self.setup_intervals_by_op: dict[Any, list[tuple[Any, Any, int]]] = {}
+        # The same for frozen operations, whose changeover depends on what is
+        # placed in front of them, and the ids of those whose circuit says so.
+        self.frozen_setup_intervals_by_op: dict[Any, list[tuple[Any, Any, int]]] = {}
+        self.sequenced_frozen: set[Any] = set()
 
+    def setup_before(self, operation_id: Any, solver: cp_model.CpSolver) -> int:
+        """Changeover in front of an operation in the solution.
 
-def _constrain_machine(
-    model: cp_model.CpModel,
-    work_center: Any,
-    machine_operations: list[Any],
-    variables: tuple[
-        dict[tuple[Any, Any], Any],
-        dict[tuple[Any, Any], Any],
-        dict[tuple[Any, Any], Any],
-        dict[tuple[Any, Any], Any],
-    ],
-    frozen_on_machine: list[Assignment],
-    ops_ctx: Mapping[Any, Any],
-    lookups: tuple[
-        dict[tuple[Any, Any, Any], int],
-        dict[tuple[Any, Any, Any], int],
-        dict[tuple[Any, Any, Any], int],
-    ],
-    *,
-    planning_horizon_start: Any,
-    horizon: int,
-    calendar_shifts: Mapping[tuple[Any, Any], Sequence[tuple[int, int, Any]]] | None,
-    terms: _SdstTerms,
-) -> None:
-    """One machine: frozen intervals, capacity, then (single lane) SDST ordering."""
-    starts, ends, intervals, presences = variables
-    machine_intervals = [
-        intervals[(operation.id, work_center.id)] for operation in machine_operations
-    ]
-    frozen_machine_intervals, frozen_metas = _frozen_machine_intervals(
-        model,
-        work_center.id,
-        frozen_on_machine,
-        planning_horizon_start=planning_horizon_start,
-        horizon=horizon,
-    )
-    constrained_machine_intervals = machine_intervals + frozen_machine_intervals
-    if work_center.max_parallel <= 1:
-        model.add_no_overlap(constrained_machine_intervals)
-    else:
-        model.add_cumulative(
-            constrained_machine_intervals,
-            [1] * len(constrained_machine_intervals),
-            work_center.max_parallel,
+        Read off the circuit: two operations may share a start when one of them
+        takes no time, and start times alone do not tell which comes first.
+        """
+        return sum(
+            minutes
+            for _interval, lit, minutes in self.setup_intervals_by_op.get(operation_id, ())
+            if solver.value(lit)
         )
-    if work_center.max_parallel > 1:
-        return
-    _add_frozen_free_sdst(
-        model,
-        work_center.id,
-        frozen_metas,
-        machine_operations,
-        ops_ctx,
-        starts,
-        ends,
-        presences,
-        lookups[0],
-    )
-    _add_sdst_circuit(
-        model,
-        work_center.id,
-        machine_operations,
-        starts,
-        ends,
-        presences,
-        lookups,
-        horizon=horizon,
-        calendar_shifts=calendar_shifts,
-        terms=terms,
-    )
 
 
-def _frozen_machine_intervals(
-    model: cp_model.CpModel,
-    work_center_id: Any,
-    frozen_on_machine: list[Assignment],
-    *,
-    planning_horizon_start: Any,
-    horizon: int,
-) -> tuple[list[Any], list[tuple[Assignment, int, int]]]:
-    """Fixed intervals for frozen assignments on one machine (sorted by start)."""
-    frozen_machine_intervals: list[Any] = []
-    frozen_metas: list[tuple[Assignment, int, int]] = []
-    for frozen_index, frozen_assignment in enumerate(
-        sorted(frozen_on_machine, key=lambda assignment: assignment.start_time)
-    ):
-        raw_start = round(
-            (frozen_assignment.start_time - planning_horizon_start).total_seconds() / 60.0
-        )
-        raw_end = round(
-            (frozen_assignment.end_time - planning_horizon_start).total_seconds() / 60.0
-        )
-        start_offset = max(0, min(raw_start, horizon))
-        end_offset = max(0, min(raw_end, horizon))
-        # Wave 12 / C12-4: refuse silently dropped frozen intervals.
-        if start_offset != raw_start or end_offset != raw_end or end_offset <= start_offset:
-            raise ValueError(
-                "frozen_assignment collapses or clamps outside the CP-SAT horizon "
-                f"(op={frozen_assignment.operation_id}, start={raw_start}, "
-                f"end={raw_end}, horizon={horizon}); refuse loudly (Wave 12 / C12-4)."
-            )
+@dataclass(frozen=True, slots=True)
+class _Stop:
+    """One operation of a machine sequence: free (variables) or frozen (minutes)."""
 
-        frozen_start = model.new_int_var(
-            start_offset,
-            start_offset,
-            f"frozen_start_{work_center_id}_{frozen_index}",
-        )
-        frozen_end = model.new_int_var(
-            end_offset,
-            end_offset,
-            f"frozen_end_{work_center_id}_{frozen_index}",
-        )
-        frozen_machine_intervals.append(
-            model.new_interval_var(
-                frozen_start,
-                end_offset - start_offset,
-                frozen_end,
-                f"frozen_interval_{work_center_id}_{frozen_index}",
-            )
-        )
-        frozen_metas.append((frozen_assignment, start_offset, end_offset))
-    return frozen_machine_intervals, frozen_metas
+    operation: Any
+    start: Any
+    end: Any
+    #: Presence literal, or ``None`` for frozen work, which is always there.
+    presence: Any
+    #: Least processing minutes on this machine.
+    minutes: int
+    #: Open spans of the machine and of each resource held, frozen work only.
+    calendars: tuple[list[tuple[int, int]], ...] = ()
+    #: Changeover stamped on frozen work, for a predecessor outside the context.
+    stamped_setup: int = 0
+    #: Given times of frozen work in minutes, not rounded to the grid.
+    given: tuple[float, float] = (0.0, 0.0)
+
+    @property
+    def frozen(self) -> bool:
+        return self.presence is None
 
 
-def _add_frozen_free_sdst(
-    model: cp_model.CpModel,
-    work_center_id: Any,
-    frozen_metas: list[tuple[Assignment, int, int]],
-    machine_operations: list[Any],
-    ops_ctx: Mapping[Any, Any],
-    starts: dict[tuple[Any, Any], Any],
-    ends: dict[tuple[Any, Any], Any],
-    presences: dict[tuple[Any, Any], Any],
-    setup_minutes_lookup: dict[tuple[Any, Any, Any], int],
-) -> None:
-    """Wave 12 / C12-1: SDST between frozen ↔ free ops (the circuit is free-only)."""
-    for frozen_index, (frozen_assignment, frozen_start_off, frozen_end_off) in enumerate(
-        frozen_metas
-    ):
-        frozen_op = ops_ctx.get(frozen_assignment.operation_id)
-        if frozen_op is None:
-            raise ValueError(
-                "frozen_assignment operation missing from frozen_context_operations "
-                f"(op={frozen_assignment.operation_id}); cannot enforce SDST "
-                "(Wave 12 / C12-1)."
-            )
-        for op_j in machine_operations:
-            presence = presences[(op_j.id, work_center_id)]
-            setup_fj = setup_minutes_lookup.get(
-                (work_center_id, frozen_op.state_id, op_j.state_id), 0
-            )
-            setup_jf = setup_minutes_lookup.get(
-                (work_center_id, op_j.state_id, frozen_op.state_id), 0
-            )
-            j_before = model.new_bool_var(f"frozen_ord_{work_center_id}_{frozen_index}_{op_j.id}")
-            model.add(
-                ends[(op_j.id, work_center_id)] + setup_jf <= frozen_start_off
-            ).only_enforce_if([j_before, presence])
-            model.add(
-                starts[(op_j.id, work_center_id)] >= frozen_end_off + setup_fj
-            ).only_enforce_if([j_before.negated(), presence])
+@dataclass(frozen=True, slots=True)
+class _SequenceModel:
+    """What every arc of one machine's circuit needs."""
+
+    model: cp_model.CpModel
+    work_center_id: Any
+    lookups: _TransitionLookups
+    horizon: int
+    calendar_shifts: Mapping[tuple[Any, Any], Sequence[tuple[int, int, Any]]]
+    terms: _SdstTerms
+
+    def setup_minutes(self, before: _Stop, after: _Stop) -> int:
+        key = (self.work_center_id, before.operation.state_id, after.operation.state_id)
+        return self.lookups[0].get(key, 0)
 
 
-def _add_sdst_circuit(
-    model: cp_model.CpModel,
-    work_center_id: Any,
-    machine_operations: list[Any],
-    starts: dict[tuple[Any, Any], Any],
-    ends: dict[tuple[Any, Any], Any],
-    presences: dict[tuple[Any, Any], Any],
-    lookups: tuple[
-        dict[tuple[Any, Any, Any], int],
-        dict[tuple[Any, Any, Any], int],
-        dict[tuple[Any, Any, Any], int],
-    ],
-    *,
-    horizon: int,
-    calendar_shifts: Mapping[tuple[Any, Any], Sequence[tuple[int, int, Any]]] | None,
-    terms: _SdstTerms,
-) -> None:
-    """One machine's circuit: depot arcs, transition arcs, self-loops, unused depot."""
-    n = len(machine_operations)
-    op_index: dict[Any, int] = {op.id: idx for idx, op in enumerate(machine_operations)}
-    depot = n  # virtual depot node
+def _add_sdst_circuit(sequence: _SequenceModel, free: list[_Stop], frozen: list[_Stop]) -> None:
+    """One machine's circuit: depot arcs, transition arcs, self-loops, unused depot.
 
+    Frozen work takes part as fixed stops, so a changeover is charged and timed
+    between real neighbours only. Frozen stops follow one another in time order;
+    a free operation goes into a gap between two of them if it is long enough.
+    """
+    model, work_center_id = sequence.model, sequence.work_center_id
+    stops = free + frozen
+    depot = len(stops)  # virtual depot node
     arcs: list[tuple[int, int, Any]] = []
 
     # Depot → operation (operation is first on machine)
-    for operation in machine_operations:
-        lit = model.new_bool_var(f"arc_depot_{operation.id}_{work_center_id}")
-        arcs.append((depot, op_index[operation.id], lit))
-        model.add_implication(lit, presences[(operation.id, work_center_id)])
+    for index, stop in enumerate(stops):
+        if stop.frozen and stop is not frozen[0]:
+            continue
+        lit = model.new_bool_var(f"arc_depot_{stop.operation.id}_{work_center_id}")
+        arcs.append((depot, index, lit))
+        if stop.presence is not None:
+            model.add_implication(lit, stop.presence)
+        elif stop.stamped_setup:
+            _reserve_setup(sequence, stop, stop.stamped_setup, lit)
 
     # Operation → depot (operation is last on machine)
-    for operation in machine_operations:
-        lit = model.new_bool_var(f"arc_{operation.id}_depot_{work_center_id}")
-        arcs.append((op_index[operation.id], depot, lit))
-        model.add_implication(lit, presences[(operation.id, work_center_id)])
+    for index, stop in enumerate(stops):
+        if stop.frozen and stop is not frozen[-1]:
+            continue
+        lit = model.new_bool_var(f"arc_{stop.operation.id}_depot_{work_center_id}")
+        arcs.append((index, depot, lit))
+        if stop.presence is not None:
+            model.add_implication(lit, stop.presence)
 
-    # Operation → operation arcs (j directly follows i)
-    for op_i in machine_operations:
-        for op_j in machine_operations:
-            if op_i.id == op_j.id:
+    # Operation → operation arcs (the second directly follows the first)
+    gaps = _frozen_gaps(frozen, sequence.horizon)
+    for i, before in enumerate(stops):
+        for j, after in enumerate(stops):
+            if i == j or not _may_follow(
+                sequence, before, after, i - len(free), j - len(free), gaps
+            ):
                 continue
-            lit = model.new_bool_var(f"arc_{op_i.id}_{op_j.id}_{work_center_id}")
-            arcs.append((op_index[op_i.id], op_index[op_j.id], lit))
-            _add_transition_arc(
-                model,
-                work_center_id,
-                op_i,
-                op_j,
-                lit,
-                starts,
-                ends,
-                presences,
-                lookups,
-                horizon=horizon,
-                calendar_shifts=calendar_shifts,
-                terms=terms,
+            lit = model.new_bool_var(
+                f"arc_{before.operation.id}_{after.operation.id}_{work_center_id}"
             )
+            arcs.append((i, j, lit))
+            _add_transition_arc(sequence, before, after, lit)
 
     # Self-loops for absent operations (not assigned to this machine)
-    for operation in machine_operations:
-        absent = presences[(operation.id, work_center_id)].negated()
-        arcs.append((op_index[operation.id], op_index[operation.id], absent))
+    for index, stop in enumerate(free):
+        arcs.append((index, index, stop.presence.negated()))
 
     # Self-loop for depot when machine is completely unused
-    machine_presences = [
-        presences[(operation.id, work_center_id)] for operation in machine_operations
-    ]
-    unused = model.new_bool_var(f"unused_{work_center_id}")
-    model.add(sum(machine_presences) == 0).only_enforce_if(unused)
-    model.add(sum(machine_presences) >= 1).only_enforce_if(unused.negated())
-    arcs.append((depot, depot, unused))
+    if not frozen:
+        presences = [stop.presence for stop in free]
+        unused = model.new_bool_var(f"unused_{work_center_id}")
+        model.add(sum(presences) == 0).only_enforce_if(unused)
+        model.add(sum(presences) >= 1).only_enforce_if(unused.negated())
+        arcs.append((depot, depot, unused))
 
     model.add_circuit(arcs)
 
 
-def _add_transition_arc(
-    model: cp_model.CpModel,
-    work_center_id: Any,
-    op_i: Any,
-    op_j: Any,
-    lit: Any,
-    starts: dict[tuple[Any, Any], Any],
-    ends: dict[tuple[Any, Any], Any],
-    presences: dict[tuple[Any, Any], Any],
-    lookups: tuple[
-        dict[tuple[Any, Any, Any], int],
-        dict[tuple[Any, Any, Any], int],
-        dict[tuple[Any, Any, Any], int],
-    ],
-    *,
-    horizon: int,
-    calendar_shifts: Mapping[tuple[Any, Any], Sequence[tuple[int, int, Any]]] | None,
-    terms: _SdstTerms,
-) -> None:
-    """Arc ``i → j``: timing with setup, setup window, objective terms."""
-    setup_minutes_lookup, setup_material_lookup, setup_energy_lookup = lookups
-    model.add_implication(lit, presences[(op_i.id, work_center_id)])
-    model.add_implication(lit, presences[(op_j.id, work_center_id)])
+def _frozen_gaps(frozen: list[_Stop], horizon: int) -> list[int]:
+    """Free minutes in front of each frozen stop, then behind the last one."""
+    starts = [stop.start for stop in frozen] + [horizon]
+    ends = [0] + [stop.end for stop in frozen]
+    return [start - end for start, end in zip(starts, ends, strict=True)]
 
-    # Timing: j starts after i ends + setup from state(i) → state(j)
-    state_key = (work_center_id, op_i.state_id, op_j.state_id)
-    setup_minutes = setup_minutes_lookup.get(state_key, 0)
-    model.add(
-        starts[(op_j.id, work_center_id)] >= ends[(op_i.id, work_center_id)] + setup_minutes
-    ).only_enforce_if(lit)
 
+def _may_follow(
+    sequence: _SequenceModel, before: _Stop, after: _Stop, i: int, j: int, gaps: list[int]
+) -> bool:
+    """False when ``after`` can never directly follow ``before``.
+
+    ``i`` and ``j`` count frozen stops from 0; a negative one is a free
+    operation. Work next to a frozen stop has to fit into the gap beside it.
+    Two frozen stops too close for their changeover may not stay neighbours:
+    what stood between them has been freed, and something has to stand there.
+    """
+    if not before.frozen and not after.frozen:
+        return True
+    setup = sequence.setup_minutes(before, after)
+    if before.frozen and after.frozen:
+        if j != i + 1 or after.given[0] - before.given[1] < setup - 1e-9:
+            return False
+    elif before.frozen:
+        return setup + after.minutes <= gaps[i + 1]
+    elif before.minutes + setup > gaps[j]:
+        return False
+    start, end = after.given
+    return all(
+        any(open_m <= start - setup and end <= close_m for open_m, close_m in spans)
+        for spans in after.calendars
+    )
+
+
+def _reserve_setup(
+    sequence: _SequenceModel, stop: _Stop, minutes: int, lit: Any, *, not_before: Any = None
+) -> Any:
+    """Optional window ``[start - minutes, start)`` in front of a stop; its start.
+
+    Its own start variable is constrained only under ``lit``: passing the end
+    of the previous operation instead would weld the two together, since an
+    interval enforces start + size == end, and forbid machine idle time (P0-1).
+    The window feeds the aux-resource cumulatives and matches the checker's
+    setup-window semantics.
+    """
+    model, terms = sequence.model, sequence.terms
+    name = lit.name.removeprefix("arc_")
+    su_start = model.new_int_var(0, sequence.horizon, f"su_start_{name}")
+    model.add(su_start == stop.start - minutes).only_enforce_if(lit)
+    if not_before is not None:
+        model.add(su_start >= not_before).only_enforce_if(lit)
+    interval = model.new_optional_interval_var(
+        su_start, minutes, stop.start, lit, f"setup_interval_{name}"
+    )
+    by_op = terms.frozen_setup_intervals_by_op if stop.frozen else terms.setup_intervals_by_op
+    by_op.setdefault(stop.operation.id, []).append((interval, lit, minutes))
+    return su_start
+
+
+def _add_transition_arc(sequence: _SequenceModel, before: _Stop, after: _Stop, lit: Any) -> None:
+    """Arc ``before → after``: timing with setup, setup window, objective terms."""
+    model, terms = sequence.model, sequence.terms
+    for stop in (before, after):
+        if stop.presence is not None:
+            model.add_implication(lit, stop.presence)
+
+    # Timing: after starts once before ends + setup from its state. For two
+    # frozen stops ``_may_follow`` has checked it.
+    setup_minutes = sequence.setup_minutes(before, after)
+    timed = not (before.frozen and after.frozen)
+    if timed:
+        model.add(after.start >= before.end + setup_minutes).only_enforce_if(lit)
     if setup_minutes:
         terms.setup.append(setup_minutes * lit)
-
-        # Reserve setup as an optional window ending exactly at op_j's start:
-        # [start_j - setup, start_j], with its own start var constrained only
-        # under `lit`. The previous form passed ends[i] as the interval start,
-        # which — since a CP-SAT IntervalVar enforces start + size == end —
-        # welded start_j == end_i + setup and forbade machine idle,
-        # right-shifting op_i and cutting the true optimum (P0-1). This still
-        # feeds the aux-resource cumulative below and matches
-        # FeasibilityChecker's setup-window semantics (start - setup).
-        su_start = model.new_int_var(0, horizon, f"su_start_{op_i.id}_{op_j.id}_{work_center_id}")
-        model.add(su_start == starts[(op_j.id, work_center_id)] - setup_minutes).only_enforce_if(
-            lit
+        su_start = _reserve_setup(
+            sequence, after, setup_minutes, lit, not_before=before.end if timed else None
         )
-        model.add(su_start >= ends[(op_i.id, work_center_id)]).only_enforce_if(lit)
-        setup_interval = model.new_optional_interval_var(
-            su_start,
-            setup_minutes,
-            starts[(op_j.id, work_center_id)],
-            lit,
-            f"setup_interval_{op_i.id}_{op_j.id}_{work_center_id}",
-        )
-        terms.setup_intervals_by_op.setdefault(op_j.id, []).append((setup_interval, lit))
-        for open_m, _close_m, shift_lit in (calendar_shifts or {}).get(
-            (op_j.id, work_center_id), ()
-        ):
+        shift_key = (after.operation.id, sequence.work_center_id)
+        shifts = () if after.frozen else sequence.calendar_shifts.get(shift_key, ())
+        for open_m, _close_m, shift_lit in shifts:
             model.add(su_start >= open_m).only_enforce_if([lit, shift_lit])
 
-    material_loss = setup_material_lookup.get(state_key, 0)
+    state_key = (sequence.work_center_id, before.operation.state_id, after.operation.state_id)
+    _minutes, material_lookup, energy_lookup = sequence.lookups
+    material_loss = material_lookup.get(state_key, 0)
     if material_loss:
         terms.material.append(material_loss * lit)
-    energy_scaled = setup_energy_lookup.get(state_key, 0)
+    energy_scaled = energy_lookup.get(state_key, 0)
     if energy_scaled:
         terms.energy.append(energy_scaled * lit)
+
+
+class _FrozenWork:
+    """Assignments that stay where they are: their place, neighbours and holdings."""
+
+    def __init__(
+        self, problem: ScheduleProblem, cfg: _CpSatSolveConfig, operations: Mapping[Any, Any]
+    ) -> None:
+        self.assignments = cfg.frozen_assignments
+        self._operations = operations
+        self._horizon_start = problem.planning_horizon_start
+        self._requirements_by_op: dict[Any, list[Any]] = {}
+        for requirement in cfg.frozen_aux_requirements or problem.aux_requirements:
+            self._requirements_by_op.setdefault(requirement.operation_id, []).append(requirement)
+        self._shifts = {
+            owner_id: open_shift_spans(calendar, self._horizon_start)
+            for owner_id, calendar in (
+                *((machine.id, machine.calendar) for machine in problem.work_centers),
+                *((resource.id, resource.calendar) for resource in problem.auxiliary_resources),
+            )
+        }
+        self._by_machine: dict[Any, list[Assignment]] = {}
+        for assignment in self.assignments:
+            self._by_machine.setdefault(assignment.work_center_id, []).append(assignment)
+
+    def _mode(self, assignment: Assignment) -> OperationMode | None:
+        operation = self._operations[assignment.operation_id]
+        chosen = (mode for mode in operation.modes if mode.code == assignment.mode_code)
+        return next(chosen, None)
+
+    def _requirements(self, assignment: Assignment) -> list[Any]:
+        """What the assignment holds: the demand of its mode when it has one."""
+        mode = self._mode(assignment)
+        if mode is not None:
+            return list(mode.requirements)
+        return self._requirements_by_op.get(assignment.operation_id, [])
+
+    def _span(self, assignment: Assignment, horizon: int) -> tuple[int, int]:
+        """Whole minutes the assignment touches, inside the horizon."""
+        start = self._minutes(assignment.start_time)
+        end = self._minutes(assignment.end_time)
+        mode = self._mode(assignment)
+        takes_no_time = mode is not None and mode.duration_min == 0
+        # Wave 12 / C12-4: refuse silently dropped frozen intervals.
+        if start < 0 or end > horizon or end < start or (end == start and not takes_no_time):
+            raise ValueError(
+                "frozen_assignment collapses or clamps outside the CP-SAT horizon "
+                f"(op={assignment.operation_id}, start={start:g}, end={end:g}, "
+                f"horizon={horizon}); refuse loudly (Wave 12 / C12-4)."
+            )
+        return math.floor(start), math.ceil(end)
+
+    def stops_on(self, work_center_id: Any, horizon: int) -> list[_Stop]:
+        """The frozen work of one machine as fixed stops, in time order.
+
+        The stops lie on whole minutes. A minute shared by two neighbours (one
+        ends at 10:30.5, the next starts there) stays with the first, so given
+        facts never overlap each other.
+        """
+        stops: list[_Stop] = []
+        ordered = sorted(
+            self._by_machine.get(work_center_id, []),
+            key=lambda item: (item.start_time, item.end_time),
+        )
+        busy_until = None
+        for assignment in ordered:
+            first, last = self._span(assignment, horizon)
+            if busy_until is not None and assignment.start_time >= busy_until:
+                first = max(first, stops[-1].end)
+            busy_until = assignment.end_time
+            held = [work_center_id, *(r.aux_resource_id for r in self._requirements(assignment))]
+            spans = [self._shifts.get(owner_id) for owner_id in held]
+            stops.append(
+                _Stop(
+                    operation=self._operations[assignment.operation_id],
+                    start=first,
+                    end=max(first, last),
+                    presence=None,
+                    minutes=max(0, last - first),
+                    calendars=tuple(item for item in spans if item is not None),
+                    stamped_setup=int(assignment.setup_minutes or 0),
+                    given=(
+                        self._minutes(assignment.start_time),
+                        self._minutes(assignment.end_time),
+                    ),
+                )
+            )
+        return stops
+
+    def hold(self, load: _PoolLoad, resource_id: Any, terms: _SdstTerms) -> None:
+        """Charge a pool with the frozen work, wherever it runs.
+
+        The changeover in front of a frozen operation belongs to the circuit
+        that decides what stands there; elsewhere the stamp of the assignment
+        is all there is.
+        """
+        uses: list[tuple[float, float, int]] = []
+        for assignment in self.assignments:
+            demand = _quantity_of(resource_id, self._requirements(assignment))
+            if demand <= 0:
+                continue
+            start = self._minutes(assignment.start_time)
+            occupied_from = start
+            if assignment.operation_id not in terms.sequenced_frozen:
+                occupied_from -= int(assignment.setup_minutes or 0)
+            if occupied_from < 0:
+                raise ValueError(
+                    f"frozen aux setup window starts before horizon (op={assignment.operation_id})"
+                )
+            uses.append((occupied_from, self._minutes(assignment.end_time), demand))
+            for interval, _lit, _minutes in terms.frozen_setup_intervals_by_op.get(
+                assignment.operation_id, []
+            ):
+                load.hold(interval, demand)
+        for start, end, level in _step_profile(uses):
+            load.hold_always(start, end, level)
+
+    def _minutes(self, moment: Any) -> float:
+        return float((moment - self._horizon_start).total_seconds()) / 60.0
+
+
+class _PoolLoad:
+    """Intervals and demands of one auxiliary resource."""
+
+    def __init__(self, model: cp_model.CpModel, resource: Any) -> None:
+        self._model = model
+        self._resource = resource
+        self._intervals: list[Any] = []
+        self._demands: list[Any] = []
+
+    def hold(self, interval: Any, demand: Any) -> None:
+        self._intervals.append(interval)
+        self._demands.append(demand)
+
+    def hold_always(self, start: int, end: int, demand: int) -> None:
+        name = f"frozen_aux_{self._resource.id}_{len(self._intervals)}"
+        self.hold(self._model.new_fixed_size_interval_var(start, end - start, name), demand)
+
+    def close(self) -> None:
+        """Post the capacity of the pool over everything held."""
+        if self._intervals:
+            self._model.add_cumulative(self._intervals, self._demands, self._resource.pool_size)
+
+
+def _quantity_of(resource_id: Any, requirements: Sequence[Any]) -> int:
+    return sum(item.quantity_needed for item in requirements if item.aux_resource_id == resource_id)
+
+
+def _least_minutes(operation: Any, work_center: Any) -> int:
+    """Shortest processing of the operation on this machine over its modes."""
+    if operation.modes:
+        return min(int(mode.duration_min) for mode in operation.modes)
+    return duration_minutes_for(operation, work_center)
+
+
+def _step_profile(uses: list[tuple[float, float, int]]) -> list[tuple[int, int, int]]:
+    """Total of ``(start, end, quantity)`` uses as ``(start, end, level)`` steps.
+
+    The steps lie on whole minutes; a minute the level changes in keeps its
+    highest level.
+    """
+    changes: dict[float, int] = {}
+    for start, end, quantity in uses:
+        if end > start:
+            changes[start] = changes.get(start, 0) + quantity
+            changes[end] = changes.get(end, 0) - quantity
+    steps: list[tuple[int, int, int]] = []
+    level = 0
+    for moment, following in itertools.pairwise(sorted(changes)):
+        level += changes[moment]
+        low, high = math.floor(moment), math.ceil(following)
+        if level <= 0:
+            continue
+        if steps and low < steps[-1][1]:
+            start, end, before = steps[-1]
+            if level <= before:
+                low = end
+            elif start < low:
+                steps[-1] = (start, low, before)
+            else:
+                steps.pop()
+        if steps and steps[-1][1:] == (low, level):
+            steps[-1] = (steps[-1][0], high, level)
+        elif low < high:
+            steps.append((low, high, level))
+    return steps
 
 
 class CpSatSolver(BaseSolver):
@@ -862,17 +951,25 @@ class CpSatSolver(BaseSolver):
         non-zero sequence-dependent transition cost (setup time, material loss,
         or energy) is present, we split it into identical virtual lanes, each
         with `max_parallel = 1`. This preserves exact lane sequencing while
-        still allowing the original amount of concurrency overall.
+        still allowing the original amount of concurrency overall. A mode that
+        takes no time needs lanes as well: a cumulative constraint would let it
+        run while every lane is busy.
         """
-        setup_by_work_center: dict[UUID, bool] = {}
-        for entry in problem.setup_matrix:
-            if entry.setup_minutes > 0 or entry.material_loss > 0 or entry.energy_kwh > 0:
-                setup_by_work_center[entry.work_center_id] = True
+        needs_lanes = {
+            entry.work_center_id
+            for entry in problem.setup_matrix
+            if entry.setup_minutes > 0 or entry.material_loss > 0 or entry.energy_kwh > 0
+        }
+        for operation in problem.operations:
+            if any(mode.duration_min == 0 for mode in operation.modes):
+                needs_lanes.update(
+                    operation.eligible_wc_ids or (machine.id for machine in problem.work_centers)
+                )
 
         expandable = {
             work_center.id: work_center
             for work_center in problem.work_centers
-            if work_center.max_parallel > 1 and setup_by_work_center.get(work_center.id, False)
+            if work_center.max_parallel > 1 and work_center.id in needs_lanes
         }
         if not expandable:
             return problem, {}
@@ -939,24 +1036,12 @@ class CpSatSolver(BaseSolver):
     def name(self) -> str:
         return "cpsat"
 
-    def _add_machine_order_and_adjacency(
+    def _add_machine_sequences(
         self,
-        model: cp_model.CpModel,
-        problem: ScheduleProblem,
-        starts: dict[tuple[Any, Any], Any],
-        ends: dict[tuple[Any, Any], Any],
-        intervals: dict[tuple[Any, Any], Any],
-        presences: dict[tuple[Any, Any], Any],
-        setup_minutes_lookup: dict[tuple[Any, Any, Any], int],
-        setup_material_lookup: dict[tuple[Any, Any, Any], int],
-        setup_energy_lookup: dict[tuple[Any, Any, Any], int],
-        *,
-        planning_horizon_start: Any,
-        horizon: int,
-        frozen_assignments: list[Assignment] | None = None,
-        context_ops_by_id: Mapping[Any, Any] | None = None,
-        calendar_shifts: Mapping[tuple[Any, Any], Sequence[tuple[int, int, Any]]] | None = None,
-    ) -> tuple[list[Any], list[Any], list[Any], dict[Any, list[tuple[Any, Any]]]]:
+        build: _CpSatBuild,
+        lookups: _TransitionLookups,
+        frozen_work: _FrozenWork,
+    ) -> _SdstTerms:
         """Model SDST via AddCircuit (O(N²) arcs per machine, not O(N³) booleans).
 
         Uses a virtual depot node per machine.  Self-loops model absent operations.
@@ -964,164 +1049,93 @@ class CpSatSolver(BaseSolver):
 
         Per machine, in model-building order (the order is part of the CP-SAT
         search path): frozen intervals, no-overlap / cumulative capacity, then —
-        single-lane machines only — frozen ↔ free ordering and the circuit.
-
-        Returns (setup_terms, material_terms, energy_terms, setup_intervals_by_op).
+        single-lane machines only — the circuit over free and frozen work.
         """
+        model, problem = build.model, build.solve_problem
         terms = _SdstTerms()
-        frozen_assignments_by_machine: dict[Any, list[Assignment]] = {}
-        if frozen_assignments:
-            for assignment in frozen_assignments:
-                frozen_assignments_by_machine.setdefault(
-                    assignment.work_center_id,
-                    [],
-                ).append(assignment)
-        ops_ctx = context_ops_by_id or {operation.id: operation for operation in problem.operations}
-        lookups = (setup_minutes_lookup, setup_material_lookup, setup_energy_lookup)
-
         for work_center in problem.work_centers:
-            machine_operations = [
-                operation
+            free = [
+                _Stop(
+                    operation=operation,
+                    start=build.starts[(operation.id, work_center.id)],
+                    end=build.ends[(operation.id, work_center.id)],
+                    presence=build.presences[(operation.id, work_center.id)],
+                    minutes=_least_minutes(operation, work_center),
+                )
                 for operation in problem.operations
-                if (operation.id, work_center.id) in intervals
+                if (operation.id, work_center.id) in build.intervals
             ]
-            if not machine_operations:
+            if not free:
                 continue
-            _constrain_machine(
-                model,
-                work_center,
-                machine_operations,
-                (starts, ends, intervals, presences),
-                frozen_assignments_by_machine.get(work_center.id, []),
-                ops_ctx,
-                lookups,
-                planning_horizon_start=planning_horizon_start,
-                horizon=horizon,
-                calendar_shifts=calendar_shifts,
-                terms=terms,
+            frozen = frozen_work.stops_on(work_center.id, build.horizon)
+            intervals = [build.intervals[(stop.operation.id, work_center.id)] for stop in free]
+            for index, stop in enumerate(frozen):
+                name = f"frozen_interval_{work_center.id}_{index}"
+                intervals.append(
+                    model.new_fixed_size_interval_var(stop.start, stop.end - stop.start, name)
+                )
+            if work_center.max_parallel > 1:
+                model.add_cumulative(intervals, [1] * len(intervals), work_center.max_parallel)
+                continue
+            model.add_no_overlap(intervals)
+            terms.sequenced_frozen.update(stop.operation.id for stop in frozen)
+            sequence = _SequenceModel(
+                model, work_center.id, lookups, build.horizon, build.calendar_shifts, terms
             )
+            _add_sdst_circuit(sequence, free, frozen)
+        return terms
 
-        return (
-            terms.setup,
-            terms.material,
-            terms.energy,
-            terms.setup_intervals_by_op,
-        )
-
-    def _add_aux_resource_cumulative_constraints(
-        self,
-        model: cp_model.CpModel,
-        problem: ScheduleProblem,
-        eligible_by_op: dict[Any, list[Any]],
-        intervals: dict[tuple[Any, Any], Any],
-        setup_intervals_by_op: dict[Any, list[tuple[Any, Any]]],
-        *,
-        planning_horizon_start: Any | None = None,
-        horizon: int | None = None,
-        frozen_assignments: list[Assignment] | None = None,
-        frozen_aux_requirements: list[Any] | None = None,
-        mode_load: dict[Any, list[tuple[Any, list[tuple[Any, int]]]]] | None = None,
+    def _add_aux_pools(
+        self, build: _CpSatBuild, terms: _SdstTerms, frozen_work: _FrozenWork
     ) -> None:
+        """Every pool covers the setup and the processing of free and frozen work."""
+        problem = build.solve_problem
         requirements_by_op: dict[Any, list[Any]] = {}
         for requirement in problem.aux_requirements:
             requirements_by_op.setdefault(requirement.operation_id, []).append(requirement)
 
         for resource in problem.auxiliary_resources:
-            resource_intervals: list[Any] = []
-            demands: list[int] = []
+            load = _PoolLoad(build.model, resource)
             for operation in problem.operations:
+                setups = terms.setup_intervals_by_op.get(operation.id, [])
                 if operation.modes:
-                    for interval, pairs in (mode_load or {}).get(operation.id, []):
-                        needed = sum(qty for aux_id, qty in pairs if aux_id == resource.id)
-                        if needed > 0:
-                            resource_intervals.append(interval)
-                            demands.append(needed)
-                    continue
-                demand = sum(
-                    requirement.quantity_needed
-                    for requirement in requirements_by_op.get(operation.id, [])
-                    if requirement.aux_resource_id == resource.id
-                )
-                if demand <= 0:
-                    continue
-                # Processing intervals
-                for work_center_id in eligible_by_op[operation.id]:
-                    resource_intervals.append(intervals[(operation.id, work_center_id)])
-                    demands.append(demand)
-
-                # Setup intervals preceding this operation also reserve the resource
-                for setup_interval, _arc_lit in setup_intervals_by_op.get(operation.id, []):
-                    resource_intervals.append(setup_interval)
-                    demands.append(demand)
-
-            # Wave 12 / C12-2: reserve aux capacity held by frozen work.
-            if frozen_assignments and planning_horizon_start is not None and horizon is not None:
-                frozen_reqs_by_op: dict[Any, list[Any]] = {}
-                for requirement in frozen_aux_requirements or []:
-                    frozen_reqs_by_op.setdefault(requirement.operation_id, []).append(requirement)
-                for frozen_index, frozen_assignment in enumerate(frozen_assignments):
-                    demand = sum(
-                        requirement.quantity_needed
-                        for requirement in frozen_reqs_by_op.get(frozen_assignment.operation_id, [])
-                        if requirement.aux_resource_id == resource.id
-                    )
+                    demand = self._hold_by_mode(build, load, operation, resource.id, bool(setups))
+                else:
+                    demand = _quantity_of(resource.id, requirements_by_op.get(operation.id, []))
                     if demand <= 0:
                         continue
-                    start_offset = round(
-                        (frozen_assignment.start_time - planning_horizon_start).total_seconds()
-                        / 60.0
-                    )
-                    end_offset = round(
-                        (frozen_assignment.end_time - planning_horizon_start).total_seconds() / 60.0
-                    )
-                    if end_offset <= start_offset:
-                        raise ValueError(
-                            f"frozen aux interval collapses (op={frozen_assignment.operation_id})"
-                        )
-                    frozen_start = model.new_int_var(
-                        start_offset,
-                        start_offset,
-                        f"frozen_aux_start_{resource.id}_{frozen_index}",
-                    )
-                    frozen_end = model.new_int_var(
-                        end_offset,
-                        end_offset,
-                        f"frozen_aux_end_{resource.id}_{frozen_index}",
-                    )
-                    resource_intervals.append(
-                        model.new_interval_var(
-                            frozen_start,
-                            end_offset - start_offset,
-                            frozen_end,
-                            f"frozen_aux_proc_{resource.id}_{frozen_index}",
-                        )
-                    )
-                    demands.append(demand)
-                    setup_minutes = int(getattr(frozen_assignment, "setup_minutes", 0) or 0)
-                    if setup_minutes > 0:
-                        su_start_off = start_offset - setup_minutes
-                        if su_start_off < 0:
-                            raise ValueError(
-                                "frozen aux setup window starts before horizon "
-                                f"(op={frozen_assignment.operation_id})"
-                            )
-                        su_start = model.new_int_var(
-                            su_start_off,
-                            su_start_off,
-                            f"frozen_aux_su_start_{resource.id}_{frozen_index}",
-                        )
-                        resource_intervals.append(
-                            model.new_interval_var(
-                                su_start,
-                                setup_minutes,
-                                frozen_start,
-                                f"frozen_aux_setup_{resource.id}_{frozen_index}",
-                            )
-                        )
-                        demands.append(demand)
+                    for work_center_id in build.eligible_by_op[operation.id]:
+                        load.hold(build.intervals[(operation.id, work_center_id)], demand)
+                # Setup intervals preceding this operation also reserve the resource
+                if demand is not None:
+                    for setup_interval, _lit, _minutes in setups:
+                        load.hold(setup_interval, demand)
+            # Wave 12 / C12-2: reserve aux capacity held by frozen work.
+            frozen_work.hold(load, resource.id, terms)
+            load.close()
 
-            if resource_intervals:
-                model.add_cumulative(resource_intervals, demands, resource.pool_size)
+    @staticmethod
+    def _hold_by_mode(
+        build: _CpSatBuild, load: _PoolLoad, operation: Any, resource_id: Any, has_setups: bool
+    ) -> Any:
+        """Charge the selected mode; return its demand for the changeover, if any."""
+        for interval, mode in build.mode_load.get(operation.id, []):
+            needed = _quantity_of(resource_id, mode.requirements)
+            if needed > 0:
+                load.hold(interval, needed)
+        quantities = {
+            mode.code: _quantity_of(resource_id, mode.requirements) for mode in operation.modes
+        }
+        low, high = min(quantities.values()), max(quantities.values())
+        if high <= 0 or not has_setups:
+            return None
+        if low == high:
+            return high
+        demand = build.model.new_int_var(low, high, f"mode_demand_{resource_id}_{operation.id}")
+        build.model.add(
+            demand == sum(quantities[code] * flag for code, flag in build.mode_vars[operation.id])
+        )
+        return demand
 
     def _build_weighted_objective(
         self,
@@ -1129,9 +1143,7 @@ class CpSatSolver(BaseSolver):
         problem: ScheduleProblem,
         horizon: int,
         makespan: Any,
-        setup_terms: list[Any],
-        material_terms: list[Any],
-        energy_terms: list[Any],
+        terms: _SdstTerms,
         selected_ends: dict[Any, Any],
         objective_weights: dict[str, int],
         material_loss_scale: int,
@@ -1149,7 +1161,8 @@ class CpSatSolver(BaseSolver):
             (round(entry.energy_kwh * energy_kwh_scale) for entry in problem.setup_matrix),
             default=0,
         )
-        n_ops = max(len(problem.operations), 1)
+        # Every operation, free or frozen, has at most one changeover before it.
+        n_ops = max(len(problem.operations) + len(terms.sequenced_frozen), 1)
         setup_ub = max(1, max_setup * n_ops)
         material_ub = max(1, max_material_scaled * n_ops)
         energy_ub = max(1, max_energy_scaled * n_ops)
@@ -1157,9 +1170,9 @@ class CpSatSolver(BaseSolver):
         total_setup = model.new_int_var(0, setup_ub, "total_setup_minutes")
         total_material_scaled = model.new_int_var(0, material_ub, "total_material_loss_scaled")
         total_energy_scaled = model.new_int_var(0, energy_ub, "total_energy_kwh_scaled")
-        model.add(total_setup == (sum(setup_terms) if setup_terms else 0))
-        model.add(total_material_scaled == (sum(material_terms) if material_terms else 0))
-        model.add(total_energy_scaled == (sum(energy_terms) if energy_terms else 0))
+        model.add(total_setup == (sum(terms.setup) if terms.setup else 0))
+        model.add(total_material_scaled == (sum(terms.material) if terms.material else 0))
+        model.add(total_energy_scaled == (sum(terms.energy) if terms.energy else 0))
 
         total_tardiness, tardiness_ub = _build_tardiness_terms(
             model, problem, horizon, selected_ends
@@ -1232,6 +1245,7 @@ class CpSatSolver(BaseSolver):
         starts: dict[tuple[Any, Any], Any],
         ends: dict[tuple[Any, Any], Any],
         presences: dict[tuple[Any, Any], Any],
+        terms: _SdstTerms,
         makespan: Any,
         total_setup: Any,
         total_material_scaled: Any,
@@ -1265,43 +1279,19 @@ class CpSatSolver(BaseSolver):
                         continue
                     start_offset = solver.value(starts[(operation.id, work_center_id)])
                     end_offset = solver.value(ends[(operation.id, work_center_id)])
-                    assignments.append(
-                        mode_assignment(
-                            problem,
-                            operation,
-                            work_center_id,
-                            start_offset,
-                            end_offset,
-                            requirements_by_op,
-                            solver,
-                            mode_vars or {},
-                        )
+                    assignment = mode_assignment(
+                        problem,
+                        operation,
+                        work_center_id,
+                        start_offset,
+                        end_offset,
+                        requirements_by_op,
+                        solver,
+                        mode_vars or {},
                     )
+                    assignment.setup_minutes = terms.setup_before(operation.id, solver)
+                    assignments.append(assignment)
                     break
-
-            ops_by_id = {operation.id: operation for operation in problem.operations}
-            setup_lookup = {
-                (entry.work_center_id, entry.from_state_id, entry.to_state_id): entry.setup_minutes
-                for entry in problem.setup_matrix
-            }
-            assignments_by_machine: dict[Any, list[Assignment]] = {}
-            for assignment in assignments:
-                assignments_by_machine.setdefault(assignment.work_center_id, []).append(assignment)
-
-            for machine_assignments in assignments_by_machine.values():
-                machine_assignments.sort(key=lambda assignment: assignment.start_time)
-                previous_assignment: Assignment | None = None
-                for assignment in machine_assignments:
-                    if previous_assignment is None:
-                        assignment.setup_minutes = 0
-                    else:
-                        previous_state = ops_by_id[previous_assignment.operation_id].state_id
-                        current_state = ops_by_id[assignment.operation_id].state_id
-                        assignment.setup_minutes = setup_lookup.get(
-                            (assignment.work_center_id, previous_state, current_state),
-                            0,
-                        )
-                    previous_assignment = assignment
 
             objective = ObjectiveValues(
                 makespan_minutes=float(solver.value(makespan)),
@@ -1399,6 +1389,11 @@ class CpSatSolver(BaseSolver):
             ScheduleResult(
                 solver_name=self.name,
                 status=result_status,
+                error_category=(
+                    SolverErrorCategory.INTERNAL_ERROR
+                    if status_code == cp_model.MODEL_INVALID
+                    else SolverErrorCategory.NONE
+                ),
                 assignments=assignments,
                 objective=objective,
                 duration_ms=elapsed_ms,
@@ -1445,7 +1440,7 @@ class CpSatSolver(BaseSolver):
                 for operation in solve_problem.operations
             },
         )
-        build.mode_vars, build.mode_load = build_presence_intervals(
+        build.mode_vars, build.mode_load, build.mode_choices = build_presence_intervals(
             model,
             solve_problem,
             build.eligible_by_op,
@@ -1480,37 +1475,12 @@ class CpSatSolver(BaseSolver):
             energy_kwh_scale=cfg.energy_kwh_scale,
         )
         build.calendar_shifts = _add_calendar_shift_literals(
-            model, solve_problem, build.starts, build.ends, build.presences
+            model, solve_problem, build.starts, build.ends, build.presences, build.mode_choices
         )
-        setup_terms, material_terms, energy_terms, setup_intervals_by_op = (
-            self._add_machine_order_and_adjacency(
-                model,
-                solve_problem,
-                build.starts,
-                build.ends,
-                build.intervals,
-                build.presences,
-                *lookups,
-                planning_horizon_start=solve_problem.planning_horizon_start,
-                horizon=build.horizon,
-                frozen_assignments=cfg.frozen_assignments,
-                context_ops_by_id=context_ops_by_id,
-                calendar_shifts=build.calendar_shifts,
-            )
-        )
-        self._add_aux_resource_cumulative_constraints(
-            model,
-            solve_problem,
-            build.eligible_by_op,
-            build.intervals,
-            setup_intervals_by_op,
-            planning_horizon_start=solve_problem.planning_horizon_start,
-            horizon=build.horizon,
-            frozen_assignments=cfg.frozen_assignments,
-            frozen_aux_requirements=cfg.frozen_aux_requirements
-            or list(solve_problem.aux_requirements),
-            mode_load=build.mode_load,
-        )
+        frozen_work = _FrozenWork(solve_problem, cfg, context_ops_by_id)
+        terms = self._add_machine_sequences(build, lookups, frozen_work)
+        build.terms = terms
+        self._add_aux_pools(build, terms, frozen_work)
         build.makespan = model.new_int_var(0, build.horizon, "makespan")
         for operation in solve_problem.operations:
             model.add(build.makespan >= build.selected_ends[operation.id])
@@ -1519,9 +1489,7 @@ class CpSatSolver(BaseSolver):
             solve_problem,
             build.horizon,
             build.makespan,
-            setup_terms,
-            material_terms,
-            energy_terms,
+            terms,
             build.selected_ends,
             cfg.objective_weights,
             cfg.material_loss_scale,
@@ -1577,6 +1545,7 @@ class CpSatSolver(BaseSolver):
             build.starts,
             build.ends,
             build.presences,
+            build.terms,
             build.makespan,
             total_setup,
             total_material,
@@ -1602,11 +1571,13 @@ class CpSatSolver(BaseSolver):
             ),
             mode_vars=build.mode_vars,
         )
-        for assignment in assignments if build.virtual_to_original else ():
-            assignment.lane_id = assignment.work_center_id
-            assignment.work_center_id = build.virtual_to_original.get(
-                assignment.work_center_id, assignment.work_center_id
-            )
+        for assignment in assignments:
+            # Only a machine that was split has lanes to name: work side by
+            # side on one that was not would all claim the same lane.
+            original = build.virtual_to_original.get(assignment.work_center_id)
+            if original is not None:
+                assignment.lane_id = assignment.work_center_id
+                assignment.work_center_id = original
         return assignments, objective, metadata
 
 
@@ -1691,8 +1662,12 @@ class _CpSatBuild:
     selected_starts: dict[Any, Any] = field(default_factory=dict)
     selected_ends: dict[Any, Any] = field(default_factory=dict)
     mode_vars: dict[Any, list[tuple[str, Any]]] = field(default_factory=dict)
-    mode_load: dict[Any, list[tuple[Any, list[tuple[Any, int]]]]] = field(default_factory=dict)
+    mode_load: dict[Any, list[tuple[Any, OperationMode]]] = field(default_factory=dict)
+    mode_choices: dict[tuple[Any, Any], list[tuple[OperationMode, Any]]] = field(
+        default_factory=dict
+    )
     calendar_shifts: dict[tuple[Any, Any], list[tuple[int, int, Any]]] = field(default_factory=dict)
+    terms: _SdstTerms = field(default_factory=_SdstTerms)
     makespan: Any = None
     objective: tuple[Any, ...] | None = None
 
@@ -1745,9 +1720,9 @@ def _machine_symmetry_classes(
 ) -> list[list[Any]]:
     """Groups of genuinely interchangeable machines (P0-2 / H4).
 
-    Identical capability group, speed, lanes, setup rows, eligible-operation
-    sets and per-machine duration overrides; machines carrying frozen work are
-    never interchangeable.
+    Identical capability group, speed, lanes, shift calendar, setup rows,
+    eligible-operation sets and per-machine duration overrides; machines
+    carrying frozen work are never interchangeable.
     """
     setup_rows_by_wc: dict[Any, list[tuple[Any, Any, int, float, float]]] = {}
     for entry in solve_problem.setup_matrix:
@@ -1780,6 +1755,11 @@ def _machine_symmetry_classes(
             work_center.capability_group,
             work_center.speed_factor,
             work_center.max_parallel,
+            tuple(
+                open_shift_spans(work_center.calendar, solve_problem.planning_horizon_start) or ()
+            )
+            if work_center.calendar
+            else None,
             setup_signature,
             eligible_ops_by_wc[work_center.id],
             override_signature,

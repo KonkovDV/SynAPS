@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -21,15 +22,37 @@ from synaps.solvers._dispatch_support import (
     build_dispatch_context,
     find_earliest_feasible_slot,
     gap_scan_for,
-    recompute_assignment_setups,
+    with_actual_setups,
 )
-from synaps.solvers._time_windows import operation_earliest_offset_minutes
+from synaps.solvers._native_dispatch import NO_SLOT, NativeShop, build_native_shop
+from synaps.solvers._time_windows import (
+    horizon_end_offset_minutes,
+    operation_earliest_offset_minutes,
+)
 from synaps.solvers.coverage_outcome import stamp_honest_coverage
-from synaps.solvers.delta_notary import notarize_repair
+from synaps.solvers.delta_notary import NotaryOutcome, notarize_repair
+
+#: A failed repair is searched exactly over a neighbourhood of up to this size.
+_EXACT_RETRY_MAX_OPS = 100
 
 if TYPE_CHECKING:
     from datetime import datetime
     from uuid import UUID
+
+    from synaps.solvers._dispatch_support import DispatchContext
+
+
+def _fixed_successor_starts(
+    problem: ScheduleProblem, frozen: list[Assignment]
+) -> dict[Any, datetime]:
+    """When the earliest fixed successor of an operation starts: its deadline."""
+    start_of = {assignment.operation_id: assignment.start_time for assignment in frozen}
+    closes: dict[Any, datetime] = {}
+    for operation in problem.operations:
+        before, start = operation.predecessor_op_id, start_of.get(operation.id)
+        if before is not None and start is not None:
+            closes[before] = min(start, closes.get(before, start))
+    return closes
 
 
 def _total_tardiness(
@@ -60,69 +83,21 @@ def _total_tardiness(
     )
 
 
-def _publish_repair_result(
-    *,
-    solver_name: str,
-    problem: ScheduleProblem,
-    all_assignments: list[Assignment],
-    remaining_repair: list[Operation],
-    neighbourhood: set[Any],
-    frozen: list[Assignment],
-    repaired: list[Assignment],
-    used_cpsat_fallback: bool,
-    cpsat_fallback_num_workers: int,
-    t0: float,
-    base_assignments: list[Assignment],
-    notary_mode: str,
-    freeze_horizon_end: Any,
-    total_setup: float,
-    total_material_loss: float,
-    makespan: float,
-    total_tardiness: float,
-) -> ScheduleResult:
-    """Final notary + ScheduleResult. Default notary is exhaustive (S4)."""
+@dataclass(frozen=True)
+class _JudgedPlan:
+    """The plan after a repair, with the verdict of the notary on it."""
 
-    unrepaired_ids = [operation.id for operation in remaining_repair]
-    # Wave 11 / C2: never claim FEASIBLE while neighbourhood ops remain unrepaired.
-    # W16-P1: never claim FEASIBLE without a final notary pass — a timed-out
-    # CP-SAT fallback incumbent can overlap greedy-placed ops.
-    notary = notarize_repair(
-        problem,
-        all_assignments,
-        mode=notary_mode,
-        baseline=base_assignments,
-        freeze_horizon_end=freeze_horizon_end,
-    )
-    status = (
-        SolverStatus.FEASIBLE
-        if not unrepaired_ids and not notary.violations
-        else SolverStatus.INFEASIBLE
-    )
-    return ScheduleResult(
-        solver_name=solver_name,
-        status=status,
-        assignments=all_assignments,
-        objective=ObjectiveValues(
-            makespan_minutes=makespan,
-            total_setup_minutes=total_setup,
-            total_material_loss=total_material_loss,
-            total_tardiness_minutes=total_tardiness,
-        ),
-        duration_ms=int((time.monotonic() - t0) * 1000),
-        metadata={
-            "neighbourhood_size": len(neighbourhood),
-            "frozen_count": len(frozen),
-            "repaired_count": len(repaired),
-            "unrepaired_count": len(unrepaired_ids),
-            "cpsat_fallback_num_workers": cpsat_fallback_num_workers,
-            "used_cpsat_fallback": used_cpsat_fallback,
-            "notary_mode": notary.mode,
-            "notary_mismatch": notary.mismatch,
-            "notary_ms": notary.elapsed_ms,
-            "notary_delta_ops": notary.dirty_operations,
-            "notary_delta_machines": notary.dirty_machines,
-        },
-    )
+    repaired: list[Assignment]
+    unrepaired: list[Operation]
+    used_cpsat_fallback: bool
+    assignments: list[Assignment]
+    total_setup: float
+    notary: NotaryOutcome
+
+    @property
+    def is_lawful(self) -> bool:
+        """Wave 11 / C2 and W16-P1: every operation placed and the notary silent."""
+        return not self.unrepaired and not self.notary.violations
 
 
 class IncrementalRepair(BaseSolver):
@@ -168,9 +143,14 @@ class IncrementalRepair(BaseSolver):
             return None
 
         horizon_start = problem.planning_horizon_start
+        closes = _fixed_successor_starts(problem, frozen_assignments)
         frozen_predecessor_end_offsets: dict[Any, int] = {}
         free_operations: list[Operation] = []
         for operation in sub_operations:
+            closing = closes.get(operation.id)
+            if closing is not None:
+                deadline = min(closing, operation.latest_finish or closing)
+                operation = operation.model_copy(update={"latest_finish": deadline})
             pred_id = operation.predecessor_op_id
             if pred_id is not None and pred_id not in remaining_op_ids:
                 # Pred outside free set: must be frozen (Wave 12 / C12-3). Never
@@ -261,6 +241,10 @@ class IncrementalRepair(BaseSolver):
         mapped_kwargs["base_assignments"] = _map_assignments_onto_virtual_lanes(
             list(kwargs.get("base_assignments") or []),
             virtual_to_original,
+            problem,
+            loose=_repair_neighbourhood(
+                problem, set(kwargs.get("disrupted_op_ids") or ()), int(kwargs.get("radius", 5))
+            ),
         )
         result = self._solve_core(virtual_problem, **mapped_kwargs)
         _unroll_lane_assignments(result, virtual_to_original)
@@ -292,79 +276,101 @@ class IncrementalRepair(BaseSolver):
 
     def _solve_core(self, problem: ScheduleProblem, **kwargs: Any) -> ScheduleResult:
         t0 = time.monotonic()
-
-        # Required kwargs
         base_assignments = cast("list[Assignment]", kwargs.get("base_assignments", []))
-        disrupted_op_ids = set(cast("list[Any]", kwargs.get("disrupted_op_ids", [])))
-        radius: int = int(kwargs.get("radius", 5))
-        cpsat_fallback_num_workers: int = max(
-            1,
-            int(kwargs.get("cpsat_fallback_num_workers", kwargs.get("num_workers", 1))),
-        )
-
         if not base_assignments:
             return ScheduleResult(
                 solver_name=self.name,
                 status=SolverStatus.ERROR,
                 metadata={"error": "base_assignments required"},
             )
-
-        ops_by_id = {op.id: op for op in problem.operations}
-        op_positions = {op.id: index for index, op in enumerate(problem.operations)}
-        dispatch_context = build_dispatch_context(problem)
+        num_workers = max(
+            1, int(kwargs.get("cpsat_fallback_num_workers", kwargs.get("num_workers", 1)))
+        )
+        shop: NativeShop | None = kwargs.get("shop")
+        dispatch_context = shop.context if shop else build_dispatch_context(problem)
+        shop = shop or build_native_shop(problem, dispatch_context)
 
         # Neighbourhood: disrupted ops + `radius` downstream successors, minus frozen.
-        neighbourhood = _repair_neighbourhood(problem, disrupted_op_ids, radius)
+        neighbourhood = _repair_neighbourhood(
+            problem,
+            set(cast("list[Any]", kwargs.get("disrupted_op_ids", []))),
+            int(kwargs.get("radius", 5)),
+        )
         neighbourhood -= frozen_ids_for_repair(base_assignments, kwargs)
-
-        # Separate frozen vs. repaired assignments
         frozen = [a for a in base_assignments if a.operation_id not in neighbourhood]
-        to_repair = [
-            ops_by_id[operation_id]
-            for operation_id in sorted(neighbourhood, key=op_positions.__getitem__)
-            if operation_id in ops_by_id
-        ]
-        loop = _GreedyRepairLoop(problem, dispatch_context, frozen, op_positions)
-        remaining_repair, slot_missing = loop.run(to_repair)
-        repaired = loop.repaired
-        used_cpsat_fallback = slot_missing and self._finish_with_cpsat(
-            problem, frozen, loop, remaining_repair, cpsat_fallback_num_workers
+
+        def judge(
+            repaired: list[Assignment], unrepaired: list[Operation], used_cpsat: bool
+        ) -> _JudgedPlan:
+            # Stamps follow the final machine sequence: a repaired operation
+            # between two frozen ones changes the setup of the second.
+            rows, total_setup = with_actual_setups(frozen + repaired, dispatch_context)
+            notary = notarize_repair(
+                problem,
+                rows,
+                mode=str(kwargs.get("notary", "exhaustive")),
+                baseline=base_assignments,
+                freeze_horizon_end=kwargs.get("freeze_horizon_end"),
+            )
+            return _JudgedPlan(repaired, unrepaired, used_cpsat, rows, total_setup, notary)
+
+        loop = _GreedyRepairLoop(problem, dispatch_context, frozen, shop=shop)
+        unrepaired, slot_missing = loop.run(
+            [op for op in problem.operations if op.id in neighbourhood]
         )
-
-        all_assignments = frozen + repaired
-
-        # Recompute per-assignment setup_minutes from the final machine
-        # sequence — prevents ghost setups when a repaired op is inserted
-        # between two frozen ops.
-        total_setup = recompute_assignment_setups(all_assignments, dispatch_context)
-        horizon_start = problem.planning_horizon_start
-        makespan = (
-            max((a.end_time - horizon_start).total_seconds() / 60.0 for a in all_assignments)
-            if all_assignments
-            else 0.0
+        used_cpsat = slot_missing and self._finish_with_cpsat(
+            problem, frozen, loop, unrepaired, num_workers
         )
-
-        # Per-order tardiness (F10-consistent with objective.evaluate)
-        total_tardiness = _total_tardiness(problem, all_assignments, ops_by_id, horizon_start)
-        return _publish_repair_result(
+        plan = judge(loop.repaired, unrepaired, used_cpsat)
+        if (
+            not plan.is_lawful
+            and kwargs.get("exact_retry", True)
+            and len(neighbourhood) <= _EXACT_RETRY_MAX_OPS
+        ):
+            # The dispatcher may have blocked itself with its own placements:
+            # open the whole neighbourhood once more, around the frozen work.
+            exact = self._cpsat_fallback(
+                problem, frozen, neighbourhood, set(), num_workers=num_workers
+            )
+            if exact is not None:
+                plan = judge(exact, [], True)
+        return ScheduleResult(
             solver_name=self.name,
-            problem=problem,
-            all_assignments=all_assignments,
-            remaining_repair=remaining_repair,
-            neighbourhood=neighbourhood,
-            frozen=frozen,
-            repaired=repaired,
-            used_cpsat_fallback=used_cpsat_fallback,
-            cpsat_fallback_num_workers=cpsat_fallback_num_workers,
-            t0=t0,
-            base_assignments=base_assignments,
-            notary_mode=str(kwargs.get("notary", "exhaustive")),
-            freeze_horizon_end=kwargs.get("freeze_horizon_end"),
-            total_setup=total_setup,
-            total_material_loss=_total_material_loss(all_assignments, ops_by_id, dispatch_context),
-            makespan=makespan,
-            total_tardiness=total_tardiness,
+            status=SolverStatus.FEASIBLE if plan.is_lawful else SolverStatus.INFEASIBLE,
+            assignments=plan.assignments,
+            objective=_objective_of(problem, plan, dispatch_context),
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            metadata={
+                "neighbourhood_size": len(neighbourhood),
+                "frozen_count": len(frozen),
+                "repaired_count": len(plan.repaired),
+                "unrepaired_count": len(plan.unrepaired),
+                "cpsat_fallback_num_workers": num_workers,
+                "used_cpsat_fallback": plan.used_cpsat_fallback,
+                "notary_mode": plan.notary.mode,
+                "notary_mismatch": plan.notary.mismatch,
+                "notary_ms": plan.notary.elapsed_ms,
+                "notary_delta_ops": plan.notary.dirty_operations,
+                "notary_delta_machines": plan.notary.dirty_machines,
+            },
         )
+
+
+def _objective_of(
+    problem: ScheduleProblem, plan: _JudgedPlan, dispatch_context: DispatchContext
+) -> ObjectiveValues:
+    """Objective components of a repaired plan (F10-consistent tardiness)."""
+    ops_by_id = dispatch_context.ops_by_id
+    horizon_start = problem.planning_horizon_start
+    ends = [(a.end_time - horizon_start).total_seconds() / 60.0 for a in plan.assignments]
+    return ObjectiveValues(
+        makespan_minutes=max(ends, default=0.0),
+        total_setup_minutes=plan.total_setup,
+        total_material_loss=_total_material_loss(plan.assignments, ops_by_id, dispatch_context),
+        total_tardiness_minutes=_total_tardiness(
+            problem, plan.assignments, ops_by_id, horizon_start
+        ),
+    )
 
 
 def _repair_neighbourhood(
@@ -392,14 +398,22 @@ class _GreedyRepairLoop:
     def __init__(
         self,
         problem: ScheduleProblem,
-        dispatch_context: Any,
+        dispatch_context: DispatchContext,
         frozen: list[Assignment],
-        op_positions: dict[Any, int],
+        shop: NativeShop | None = None,
     ) -> None:
+        self.shop = shop if shop is not None and shop.knows(frozen) else None
         self.dispatch_context = dispatch_context
-        self.op_positions = op_positions
+        self.frozen = frozen
+        self.op_positions = {op.id: index for index, op in enumerate(problem.operations)}
         self.orders_by_id = {o.id: o for o in problem.orders}
         self.horizon_start = problem.planning_horizon_start
+        self.horizon_minutes = horizon_end_offset_minutes(problem)
+        self.fixed_successors = _fixed_successor_starts(problem, frozen)
+        self.closes = {
+            operation_id: (start - self.horizon_start).total_seconds() / 60.0
+            for operation_id, start in self.fixed_successors.items()
+        }
         self.all_wc_ids = [work_center.id for work_center in problem.work_centers]
         self.repaired: list[Assignment] = []
         self.scheduled_ids: set[Any] = {a.operation_id for a in frozen}
@@ -422,6 +436,12 @@ class _GreedyRepairLoop:
                 self.op_positions[operation.id],
             ),
         )
+        if self.shop is not None:
+            placed = self.shop.repair(self.frozen, remaining_repair, self.fixed_successors)
+            self.repaired = self.shop.assignments(placed)
+            self.scheduled_ids.update(row.operation_id for row in self.repaired)
+            left = [op for op in remaining_repair if op.id not in self.scheduled_ids]
+            return left, placed[0] == NO_SLOT
         while remaining_repair:
             ready = [
                 operation
@@ -470,6 +490,7 @@ class _GreedyRepairLoop:
                     self.horizon_start,
                 ),
             )
+            latest_end = min(self.horizon_minutes, self.closes.get(operation.id, float("inf")))
             eligible = operation.eligible_wc_ids if operation.eligible_wc_ids else self.all_wc_ids
             for work_center_id in eligible:
                 slot = find_earliest_feasible_slot(
@@ -480,6 +501,7 @@ class _GreedyRepairLoop:
                     earliest_start,
                     machine_index=self.machine_idx,
                     gap_scan=gap_scan_for(self.n_scan, operation),
+                    latest_end=latest_end,
                 )
                 if slot is None:
                     continue

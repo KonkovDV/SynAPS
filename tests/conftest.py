@@ -15,6 +15,7 @@ from synaps.model import (
     State,
     WorkCenter,
 )
+from synaps.solvers import greedy_dispatch, incremental_repair
 
 # Deterministic UUIDs for readability
 STATE_A_ID = uuid4()
@@ -104,6 +105,13 @@ def make_simple_problem(n_orders: int = 2, ops_per_order: int = 2) -> SchedulePr
         planning_horizon_start=HORIZON_START,
         planning_horizon_end=HORIZON_END,
     )
+
+
+@pytest.fixture
+def python_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dispatch and repair in Python, whether or not the native kernel is there."""
+    for module in (greedy_dispatch, incremental_repair):
+        monkeypatch.setattr(module, "build_native_shop", lambda *_: None)
 
 
 @pytest.fixture

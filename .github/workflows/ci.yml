@@ -281,7 +281,8 @@ jobs:
       - name: Native/Python parity tests
         run: |
           pytest -q tests/test_native_objective_parity.py tests/test_native_stabilize_parity.py \
-            tests/test_native_destroy_scoring.py tests/test_alns_native_grain.py
+            tests/test_native_destroy_scoring.py tests/test_alns_native_grain.py \
+            tests/test_native_dispatch.py
 
       - name: Run native acceleration microbenchmark
         run: |

@@ -37,6 +37,8 @@ _native_NativeSdstBatchLookup: type | None = None  # noqa: N816 - legacy test ho
 _native_compute_destroy_worst_scores: Callable[..., Any] | None = None
 _native_greedy_repair_batch: Callable[..., Any] | None = None
 _native_list_schedule_cover: Callable[..., Any] | None = None
+#: Dispatch kernel, a class: see ``synaps.solvers._native_dispatch``.
+native_dispatch_shop: Callable[..., Any] | None = None
 
 if os.getenv("SYNAPS_DISABLE_NATIVE_ACCELERATION") == "1":
     _native_compute_atcs_log_score = None
@@ -132,6 +134,7 @@ else:
             "list_schedule_cover",
             None,
         )
+        native_dispatch_shop = getattr(_synaps_native, "DispatchShop", None)
 
 
 def compute_atcs_log_score(
@@ -193,6 +196,7 @@ def _native_kernel_flags() -> dict[str, bool]:
         "destroy_worst_scores": _native_compute_destroy_worst_scores is not None,
         "greedy_repair_batch": _native_greedy_repair_batch is not None,
         "list_schedule_cover": _native_list_schedule_cover is not None,
+        "dispatch": native_dispatch_shop is not None,
     }
 
 
@@ -224,6 +228,7 @@ def get_acceleration_status() -> dict[str, Any]:
         "destroy_worst_scores_backend": "native" if kernels["destroy_worst_scores"] else "python",
         "greedy_repair_batch_backend": "native" if kernels["greedy_repair_batch"] else "python",
         "list_schedule_cover_backend": "native" if kernels["list_schedule_cover"] else "python",
+        "dispatch_backend": "native" if kernels["dispatch"] else "python",
     }
 
 
@@ -900,40 +905,39 @@ def greedy_repair_batch_native(
         return None
 
 
-def _list_schedule_cover_native_extra(
+def _cover_atcs_options(
     ready_rule: int,
     weights: np.ndarray | None,
     material_loss: np.ndarray | None,
-    k1: float,
-    k2: float,
-    k3: float,
-    floor_window: float,
-    exhaust_window: float,
-    calendar_offsets: np.ndarray | None,
-    calendar_open: np.ndarray | None,
-    calendar_close: np.ndarray | None,
+    scales: tuple[float, float, float, float],
 ) -> dict[str, Any]:
-    """Optional ATCS / shift kwargs for ``list_schedule_cover``. Empty is 24/7."""
+    """ATCS kwargs for ``list_schedule_cover``; the fifo rule needs none."""
 
-    extra: dict[str, Any] = {}
-    if int(ready_rule) != 0:
-        extra["ready_rule"] = int(ready_rule)
-        extra["k1"] = float(k1)
-        extra["k2"] = float(k2)
-        extra["k3"] = float(k3)
-        extra["floor_window"] = float(floor_window)
-        extra["exhaust_window"] = float(exhaust_window)
-        if weights is not None:
-            extra["weights"] = np.ascontiguousarray(weights, dtype=np.float64)
-        if material_loss is not None:
-            extra["material_loss"] = np.ascontiguousarray(material_loss, dtype=np.float64)
-    if calendar_offsets is not None:
-        extra["calendar_offsets"] = np.ascontiguousarray(calendar_offsets, dtype=np.int64)
-    if calendar_open is not None:
-        extra["calendar_open"] = np.ascontiguousarray(calendar_open, dtype=np.float64)
-    if calendar_close is not None:
-        extra["calendar_close"] = np.ascontiguousarray(calendar_close, dtype=np.float64)
-    return extra
+    if ready_rule == 0:
+        return {}
+    options: dict[str, Any] = {"ready_rule": int(ready_rule)}
+    for name, scale in zip(("k1", "k2", "k3", "floor_window"), scales, strict=True):
+        options[name] = float(scale)
+    for name, values in (("weights", weights), ("material_loss", material_loss)):
+        if values is not None:
+            options[name] = np.ascontiguousarray(values, dtype=np.float64)
+    return options
+
+
+def _cover_shift_options(
+    prefix: str,
+    offsets: np.ndarray | None,
+    opens: np.ndarray | None,
+    closes: np.ndarray | None,
+) -> dict[str, Any]:
+    """Shift kwargs for ``list_schedule_cover``; none means open around the clock."""
+
+    rows = (("offsets", offsets, np.int64), ("open", opens, np.float64))
+    return {
+        f"{prefix}_{name}": np.ascontiguousarray(values, dtype=grain)
+        for name, values, grain in (*rows, ("close", closes, np.float64))
+        if values is not None
+    }
 
 
 def list_schedule_cover_native(
@@ -966,23 +970,18 @@ def list_schedule_cover_native(
     calendar_offsets: np.ndarray | None = None,
     calendar_open: np.ndarray | None = None,
     calendar_close: np.ndarray | None = None,
+    aux_calendar_offsets: np.ndarray | None = None,
+    aux_calendar_open: np.ndarray | None = None,
+    aux_calendar_close: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Try native parallel SGS cover. Returns None if native unavailable."""
 
     if _native_list_schedule_cover is None or not _HAS_NUMPY:
         return None
-    extra = _list_schedule_cover_native_extra(
-        ready_rule,
-        weights,
-        material_loss,
-        k1,
-        k2,
-        k3,
-        floor_window,
-        exhaust_window,
-        calendar_offsets,
-        calendar_open,
-        calendar_close,
+    extra = _cover_atcs_options(ready_rule, weights, material_loss, (k1, k2, k3, floor_window))
+    extra |= _cover_shift_options("calendar", calendar_offsets, calendar_open, calendar_close)
+    extra |= _cover_shift_options(
+        "aux_calendar", aux_calendar_offsets, aux_calendar_open, aux_calendar_close
     )
     try:
         starts, ends, machines, setups = _native_list_schedule_cover(
@@ -1004,16 +1003,18 @@ def list_schedule_cover_native(
             np.ascontiguousarray(aux_resource_indices, dtype=np.int64),
             np.ascontiguousarray(aux_quantities, dtype=np.int32),
             np.ascontiguousarray(aux_pool_sizes, dtype=np.int32),
+            # The stay on a hot machine is a rule of placement: it holds for fifo too.
+            exhaust_window=float(exhaust_window),
             **extra,
-        )
-        return (
-            np.asarray(starts, dtype=np.float64),
-            np.asarray(ends, dtype=np.float64),
-            np.asarray(machines, dtype=np.int64),
-            np.asarray(setups, dtype=np.int64),
         )
     except Exception:
         return None
+    return (
+        np.asarray(starts, dtype=np.float64),
+        np.asarray(ends, dtype=np.float64),
+        np.asarray(machines, dtype=np.int64),
+        np.asarray(setups, dtype=np.int64),
+    )
 
 
 __all__ = [

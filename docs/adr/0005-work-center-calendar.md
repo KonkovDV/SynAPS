@@ -47,9 +47,10 @@ levers are forbidden as retunes (E4 / honesty protocol).
 4. Freeze / notary: `CALENDAR_VIOLATION` is a hard checker kind.
    `FEASIBLE` still means `proven_hard_violations = ∅`.
 5. Native `list_schedule_cover` encodes occupancy `[start-setup, end]` in one
-   published shift. An empty CSR row (no published intervals on that machine)
-   is 24/7. Gate `_NATIVE_LIST_SCHEDULE_MIN_OPS` stays 10_000; n=3000 stays
-   Python unless a process-local probe bypasses the gate.
+   published shift of the machine and of every auxiliary resource held. An
+   empty CSR row (no published intervals) is 24/7; a calendar without one whole
+   open minute is closed, not 24/7. Gate `_NATIVE_LIST_SCHEDULE_MIN_OPS` stays
+   10_000; n=3000 stays Python unless a process-local probe bypasses the gate.
 
 ## Two estimates (not a schedule)
 

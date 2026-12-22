@@ -36,6 +36,12 @@ def operation_earliest_offset_minutes(
     return float(math.ceil(floor - 1e-12))
 
 
+def horizon_end_offset_minutes(problem: Any) -> float:
+    """Last whole minute of the planning horizon."""
+    span = problem.planning_horizon_end - problem.planning_horizon_start
+    return float(math.floor(span.total_seconds() / 60.0 + 1e-12))
+
+
 def operation_latest_finish_offset_minutes(operation: Any, horizon_start: Any) -> float | None:
     """Minutes from horizon start; floored onto the integer-minute grid (C7-R1).
 
