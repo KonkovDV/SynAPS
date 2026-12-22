@@ -288,6 +288,8 @@ When disruptions occur (machine breakdown, rush order, material shortage), the s
 | Quality hold | Batch + successor ops | Freeze + reschedule successors |
 
 > **Implemented status (2026-04)**: `IncrementalRepair` engine with priority-aware greedy redispatch, correct per-order tardiness computation, and post-hoc setup recomputation. The shared dispatch path and `FeasibilityChecker` now reserve auxiliary resources across setup and processing windows, matching CP-SAT semantics. Horizon-bound validation is also enforced. See `synaps/solvers/incremental_repair.py`, `synaps/solvers/_dispatch_support.py`, `synaps/solvers/feasibility_checker.py`.
+>
+> **Since 2026-12**: an operation that stays where it is bounds the repair on both sides, as a release for its successors and as a deadline for its predecessors. When the greedy pass cannot finish, the same neighbourhood (up to 100 operations) is solved exactly; the base plan is one of its solutions, so a legal base plan can be completed. The base plan passed in is never modified.
 
 For parallel work centers, lane virtualization now triggers whenever any sequence-dependent transition cost is non-zero, not only when `setup_minutes > 0`. That means material-loss-only or energy-only transitions still receive exact lane ordering in CP-SAT.
 

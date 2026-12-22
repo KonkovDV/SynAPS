@@ -416,6 +416,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+Audit 2026-12 (`docs/rfc/AUDIT_2026_12.md`). Most of these are one defect: what an
+operation occupies, `[start - setup, end)` on one lane, in one shift of the
+machine and of every resource held, was written down separately in the
+dispatcher, the checker, CP-SAT, the repairs, the RHC stabiliser and both list
+schedules. Tests: `tests/test_occupancy_rules.py` (one shop per rule) and
+`tests/test_exhaustive_oracle.py` (every solver and the checker against a search
+over all plans of 300 tiny shops).
+
+- **O-01 CP-SAT lane ids:** with changeovers on one parallel machine only, the
+  rows of the other ones carried the machine as their lane, so the checker saw a
+  single lane and `solve_schedule` raised on a correct optimum.
+- **O-02 CP-SAT symmetry breaking** (opt-in) took machines with different shifts
+  for interchangeable and could call a solvable problem `INFEASIBLE`.
+- **O-03 calendars:** a calendar without one whole open minute was read as 24/7.
+- **O-04 CP-SAT frozen work:** a changeover was demanded between a frozen
+  operation and every free one on the machine. Frozen work is now part of the
+  machine's circuit, so only neighbours need one.
+- **O-05 CP-SAT modes:** an operation with modes follows the calendars of the
+  resources its chosen mode uses.
+- **O-06 ALNS exact repair** sees pools held on other machines and waits for a
+  predecessor that ends between two minutes.
+- **O-07 / O-08 / O-15 lanes without `lane_id`:** the checker looks for a split
+  that keeps shifts and pools as well as changeovers, without recursion
+  (`synaps/solvers/_lane_inference.py`). When the search stops at its bound the
+  finding is `LANE_INFERENCE_UNPROVEN`, not a hard violation.
+- **O-09 dispatcher:** the slot search is exact. It reads the shifts of resources,
+  the changeover the next operation gets, and the horizon. `GREED` and `BEAM`
+  no longer return plans that break these; `GREED` gives up on some tight shops
+  instead (`status=error`).
+- **O-10 `IncrementalRepair`** ends before a successor it may not move, falls back
+  to an exact repair of the neighbourhood, and leaves the caller's rows alone.
+- **O-11 RHC** plans parallel machines lane by lane and re-times a committed plan
+  only when the checker objects to it.
+- **O-12 ALNS** starts from a lawful plan, keeps operations the plan lacks in a
+  request bank, and respects order releases when it re-anchors a repair.
+- **O-13 / O-14 list schedule:** earliest starts use real durations; the native
+  kernel and the Python loop follow the same rules (work with its own time window
+  aside, KI-O2).
+- **O-16** an operation of zero duration may share a start with its neighbour;
+  **O-17** an order without operations is late by the same rule in CP-SAT and in
+  `objective.evaluate`; **O-18** results that failed carry an `error_category`.
+
 - **LBBD returned `FEASIBLE` with a calendar violation (KI-L1).**
   Post-assembly right-shifted an operation for cross-cluster precedence into
   a closed period and nothing re-checked the merge. It now moves the

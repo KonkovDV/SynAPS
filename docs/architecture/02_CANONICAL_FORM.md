@@ -64,7 +64,9 @@ $$\forall r \in \mathcal{R},\; \forall t: \quad \sum_{o \,:\, r \in \text{req}(o
 
 where $q_{o,r}$ is the requested quantity (of the selected mode, when modes are used) and $\hat{\sigma}_o$ the setup reserved immediately before $o$ on its machine.
 
-**Calendars:** the occupancy $[s_o - \hat{\sigma}_o,\ e_o]$ lies inside one published shift of the machine and of every held auxiliary resource with a non-empty calendar (empty = 24/7). Adjacent shifts are *not* merged: an operation cannot straddle a shift boundary.
+**Calendars:** the occupancy $[s_o - \hat{\sigma}_o,\ e_o]$ lies inside one published shift of the machine and of every held auxiliary resource with a non-empty calendar (empty = 24/7, no whole open minute = never open). Adjacent shifts are *not* merged: an operation cannot straddle a shift boundary.
+
+**Lanes that are not named:** $\hat{\sigma}_o$ depends on the lane, so a schedule without `lane_id` is legal when *some* split of a parallel machine into $L$ lanes satisfies all of the above.
 
 ## Objective Vector
 
