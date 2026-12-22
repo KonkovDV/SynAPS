@@ -141,42 +141,21 @@ def _lane_setup_totals(
     for a in assignments:
         by_lane[(a.work_center_id, a.lane_id)].append(a)
 
-    work_centers_by_id = {wc.id: wc for wc in problem.work_centers}
-    needs_inference = [
-        wc_id
-        for (wc_id, lane) in by_lane
-        if lane is None
-        and (work_centers_by_id.get(wc_id) is not None)
-        and work_centers_by_id[wc_id].max_parallel > 1
-        and len(by_lane[(wc_id, None)]) > 1
-    ]
-    if needs_inference:
-        from synaps.solvers.feasibility_checker import FeasibilityChecker
+    from synaps.solvers._lane_inference import infer_lanes
 
-        setup_minutes_lookup = {key: value[0] for key, value in setup_lookup.items()}
-        checker = FeasibilityChecker()
-        for wc_id in needs_inference:
-            group = by_lane.pop((wc_id, None))
-            ordered = sorted(group, key=lambda x: (x.start_time, x.end_time))
-            inferred, _exhausted = checker._assign_lanes_exact(
-                wc_id=wc_id,
-                ordered=ordered,
-                max_parallel=work_centers_by_id[wc_id].max_parallel,
-                ops_by_id=ops_by_id,
-                setup_lookup=setup_minutes_lookup,
-                strict_setup_matrix=False,
-            )
-            if inferred is None:
-                by_lane[(wc_id, None)] = group
-                continue
-            for lane_index, lane in enumerate(inferred):
-                by_lane[(wc_id, UUID(int=lane_index + 1))] = lane
+    for wc_id, split in infer_lanes(problem, assignments).items():
+        if split.lanes is None:
+            continue
+        for key in [key for key in by_lane if key[0] == wc_id]:
+            del by_lane[key]
+        for lane_index, lane in enumerate(split.lanes):
+            by_lane[(wc_id, UUID(int=lane_index + 1))] = lane
 
     total_setup = 0.0
     total_material = 0.0
     total_energy = 0.0
     for (wc_id, _lane), lane_assignments in by_lane.items():
-        ordered = sorted(lane_assignments, key=lambda x: x.start_time)
+        ordered = sorted(lane_assignments, key=lambda x: (x.start_time, x.end_time))
         for i in range(1, len(ordered)):
             prev_op = ops_by_id.get(ordered[i - 1].operation_id)
             curr_op = ops_by_id.get(ordered[i].operation_id)

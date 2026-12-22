@@ -2,105 +2,34 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from synaps.calendar import processing_fits_calendar
 from synaps.precedence import edge_violation
+from synaps.solvers._lane_inference import infer_lanes
 from synaps.timegrain import (
     GRAIN_EPSILON_MIN,
     duration_minutes_for,
     physical_processing_minutes_for,
 )
 
-
-class _LaneSearchBudgetExceeded(Exception):  # noqa: N818
-    """Internal control flow: the exact lane search hit its state budget (F7)."""
-
-
-def _exact_lane_assignment(
-    starts: list[Any],
-    ends: list[Any],
-    gap_minutes: Any,
-    max_parallel: int,
-) -> list[int] | None:
-    """Memoized backtracking lane assignment (F7 engine).
-
-    ``starts``/``ends`` are per-op datetimes in processing (start, end) order;
-    ``gap_minutes(from_idx, to_idx)`` returns the setup minutes required when
-    op ``to_idx`` directly follows op ``from_idx`` on a lane (``math.inf`` for
-    a forbidden transition). Returns the lane index per op, or None when no
-    assignment into at most ``max_parallel`` setup-aware lanes exists — a
-    PROVEN infeasibility: processing in start order and branching over every
-    admissible lane explores all assignments consistent with the time order.
-
-    Lane interchangeability is quotiented out by memoizing failure states on
-    the canonically sorted tail vector. ``_LaneSearchBudgetExceeded`` signals
-    the caller to fall back to the greedy heuristic.
-    """
-    n = len(starts)
-    visited: set[tuple[int, tuple[int, ...]]] = set()
-    chosen: list[tuple[int, int]] = []  # (lane_idx, op_idx) along the path
-
-    def search(i: int, tails: tuple[int, ...]) -> bool:
-        if i == n:
-            return True
-        key = (i, tuple(sorted(tails)))
-        if key in visited:
-            return False
-        if len(visited) >= _LANE_EXACT_STATE_BUDGET:
-            raise _LaneSearchBudgetExceeded
-        # Candidate lanes: distinct non-empty tails that admit the gap,
-        # tightest (latest-available) first; one empty lane, if any, last.
-        availability: list[tuple[Any, int]] = []
-        seen_tails: set[int] = set()
-        for lane_idx, tail in enumerate(tails):
-            if tail == -1 or tail in seen_tails:
-                continue
-            seen_tails.add(tail)
-            required = gap_minutes(tail, i)
-            if math.isinf(required):
-                continue
-            available_at = ends[tail] + timedelta(minutes=required)
-            if available_at <= starts[i]:
-                availability.append((available_at, lane_idx))
-        candidates = [lane_idx for _avail, lane_idx in sorted(availability, reverse=True)]
-        if -1 in tails:
-            candidates.append(tails.index(-1))
-        for lane_idx in candidates:
-            new_tails = list(tails)
-            new_tails[lane_idx] = i
-            chosen.append((lane_idx, i))
-            if search(i + 1, tuple(new_tails)):
-                return True
-            chosen.pop()
-        visited.add(key)
-        return False
-
-    if not search(0, tuple([-1] * max_parallel)):
-        return None
-    lane_of = [0] * n
-    for lane_idx, op_idx in chosen:
-        lane_of[op_idx] = lane_idx
-    return lane_of
-
-
 if TYPE_CHECKING:
     from synaps.model import (
         Assignment,
         ScheduleProblem,
     )
+    from synaps.solvers._lane_inference import LaneSplit
 
 
-# F7 (audit v4): bounds for the exact (memoized-backtracking) lane-assignment
-# search on parallel machines. Beyond them the checker falls back to the legacy
-# greedy inference (a heuristic — its infeasibility verdict is then UNPROVEN;
-# the exact search's verdict is complete by construction).
-_LANE_EXACT_MAX_OPS = 512
-_LANE_EXACT_MAX_PARALLEL = 8
-_LANE_EXACT_STATE_BUDGET = 200_000
+# F7 (audit v4): bounds for the exact lane search on parallel machines
+# (``_lane_inference``, which also has a budget of its own). Beyond them the
+# checker falls back to the legacy greedy inference (a heuristic — its
+# infeasibility verdict is then UNPROVEN; the exact search's verdict is
+# complete by construction).
+_LANE_EXACT_MAX_OPS = 20_000
+_LANE_EXACT_MAX_PARALLEL = 64
 
 #: Advisory kinds that flag checker uncertainty without proving a hard fault.
 #: Callers that treat ``check`` as a boolean feasibility oracle should filter
@@ -117,6 +46,39 @@ _GREEDY_UNPROVEN_TRIGGER_KINDS: frozenset[str] = frozenset(
         "MISSING_SETUP_ENTRY",
     }
 )
+
+
+def _unproven_lanes(wc_id: Any, count: int, max_parallel: int) -> FeasibilityViolation:
+    return FeasibilityViolation(
+        "LANE_INFERENCE_UNPROVEN",
+        (
+            f"Machine {wc_id}: the exact lane search was not completed "
+            f"(n={count}, max_parallel={max_parallel} exceeded exact bounds or "
+            f"exhausted the search budget); hard lane/setup violations on this "
+            f"machine are UNPROVEN."
+        ),
+        work_center_id=wc_id,
+    )
+
+
+def _flag_unproven_lanes(
+    splits: dict[Any, LaneSplit],
+    by_machine: dict[Any, list[Assignment]],
+    work_centers_by_id: dict[Any, Any],
+    violations: list[FeasibilityViolation],
+) -> None:
+    """A calendar or a pool broken on unproven lanes may hold on other ones."""
+
+    flagged = {v.work_center_id for v in violations if v.kind == "LANE_INFERENCE_UNPROVEN"}
+    broken = {v.operation_id for v in violations if v.kind == "CALENDAR_VIOLATION"}
+    pools = any(v.kind == "AUX_RESOURCE_CAPACITY_VIOLATION" for v in violations)
+    for wc_id, split in splits.items():
+        rows = by_machine[wc_id]
+        if split.proven or wc_id in flagged:
+            continue
+        if pools or any(row.operation_id in broken for row in rows):
+            max_parallel = work_centers_by_id[wc_id].max_parallel
+            violations.append(_unproven_lanes(wc_id, len(rows), max_parallel))
 
 
 def _operation_at_mode(operation: Any, assignment: Any) -> Any:
@@ -558,84 +520,13 @@ class FeasibilityChecker:
                 chosen_available_at = available_at
         return chosen_lane_index, False
 
-    def _lane_gap_minutes(
-        self,
-        *,
-        wc_id: Any,
-        from_state_id: Any,
-        to_state_id: Any,
-        setup_lookup: dict[Any, Any],
-        strict_setup_matrix: bool,
-    ) -> float:
-        """Setup minutes required before a lane tail admits the next operation.
-
-        Violation-free variant of ``_lookup_required_setup`` for the exact lane
-        search: a missing cross-state cell under ``strict_setup_matrix`` is a
-        FORBIDDEN transition (``inf``), not a recorded violation — diagnostics
-        stay with the greedy path.
-        """
-        key = (wc_id, from_state_id, to_state_id)
-        if key in setup_lookup:
-            return float(setup_lookup[key])
-        if from_state_id == to_state_id or not strict_setup_matrix:
-            return 0.0
-        return math.inf
-
-    def _assign_lanes_exact(
-        self,
-        *,
-        wc_id: Any,
-        ordered: list[Assignment],
-        max_parallel: int,
-        ops_by_id: dict[Any, Any],
-        setup_lookup: dict[Any, Any],
-        strict_setup_matrix: bool,
-    ) -> tuple[list[list[Assignment]] | None, bool]:
-        """Exact lane assignment via memoized backtracking (F7).
-
-        Processing operations in ``(start, end)`` order and branching over
-        every admissible lane explores ALL lane assignments consistent with the
-        time order, so a ``None`` result is a PROVEN infeasibility — unlike the
-        greedy heuristic, which cannot distinguish "no assignment exists" from
-        "my choices were unlucky". Lane interchangeability is quotiented out by
-        canonically sorting the tail vector before memoization (in the engine,
-        ``_exact_lane_assignment``).
-
-        Returns ``(lanes, budget_exhausted)``; on budget exhaustion ``lanes``
-        is ``None`` and the caller must fall back to the greedy heuristic.
-        """
-        known = [a for a in ordered if a.operation_id in ops_by_id]
-        states = [ops_by_id[a.operation_id].state_id for a in known]
-        ends = [a.end_time for a in known]
-        starts = [a.start_time for a in known]
-
-        def gap_minutes(from_idx: int, to_idx: int) -> float:
-            return self._lane_gap_minutes(
-                wc_id=wc_id,
-                from_state_id=states[from_idx],
-                to_state_id=states[to_idx],
-                setup_lookup=setup_lookup,
-                strict_setup_matrix=strict_setup_matrix,
-            )
-
-        try:
-            lane_of = _exact_lane_assignment(starts, ends, gap_minutes, max_parallel)
-        except _LaneSearchBudgetExceeded:
-            return None, True
-        if lane_of is None:
-            return None, False
-
-        lanes: list[list[Assignment]] = [[] for _ in range(max_parallel)]
-        for op_idx, lane_idx in enumerate(lane_of):
-            lanes[lane_idx].append(known[op_idx])
-        return [lane for lane in lanes if lane], False
-
     def _build_lane_sequences(
         self,
         *,
         wc_id: Any,
         machine_assignments: list[Assignment],
         max_parallel: int,
+        split: LaneSplit | None,
         ops_by_id: dict[Any, Any],
         setup_lookup: dict[Any, Any],
         violations: list[FeasibilityViolation],
@@ -644,15 +535,15 @@ class FeasibilityChecker:
     ) -> tuple[list[list[Assignment]], bool]:
         """Group a parallel machine's assignments into per-lane serial sequences.
 
-        Uses explicit ``lane_id`` metadata when every assignment carries it;
-        otherwise infers lanes. F7 (audit v4): inference is EXACT (memoized
-        backtracking, ``_assign_lanes_exact``) within documented bounds, so a
-        SETUP_GAP_VIOLATION is a proven infeasibility, not a greedy artifact;
-        beyond the bounds the legacy greedy heuristic runs (verdict unproven).
+        Uses explicit ``lane_id`` metadata when every assignment carries it
+        (``split is None``) and the inferred ``split`` otherwise. F7 (audit
+        v4): inference is EXACT within its bounds, so a SETUP_GAP_VIOLATION is
+        a proven infeasibility, not a greedy artifact; beyond the bounds the
+        legacy greedy heuristic runs (verdict unproven).
         Returns ``(lane_sequences, aborted)`` where ``aborted`` means the whole
         check must stop (strict setup-matrix miss in non-exhaustive mode).
         """
-        if all(assignment.lane_id is not None for assignment in machine_assignments):
+        if split is None:
             return self._lanes_from_metadata(
                 wc_id=wc_id,
                 machine_assignments=machine_assignments,
@@ -660,48 +551,14 @@ class FeasibilityChecker:
                 violations=violations,
             ), False
 
-        inference_unproven = False
-        if (
-            len(machine_assignments) <= _LANE_EXACT_MAX_OPS
-            and max_parallel <= _LANE_EXACT_MAX_PARALLEL
-        ):
-            ordered = sorted(
-                machine_assignments,
-                key=lambda item: (item.start_time, item.end_time),
-            )
-            exact_lanes, budget_exhausted = self._assign_lanes_exact(
-                wc_id=wc_id,
-                ordered=ordered,
-                max_parallel=max_parallel,
-                ops_by_id=ops_by_id,
-                setup_lookup=setup_lookup,
-                strict_setup_matrix=strict_setup_matrix,
-            )
-            if exact_lanes is not None:
-                return exact_lanes, False
-            if not budget_exhausted:
-                # Proven infeasible: run the greedy walk purely to surface the
-                # legacy diagnostics (MISSING_SETUP_ENTRY / SETUP_GAP_VIOLATION)
-                # and to derive lanes for the downstream aux-window math.
-                return self._assign_lanes_greedy(
-                    wc_id=wc_id,
-                    machine_assignments=machine_assignments,
-                    max_parallel=max_parallel,
-                    ops_by_id=ops_by_id,
-                    setup_lookup=setup_lookup,
-                    violations=violations,
-                    exhaustive=exhaustive,
-                    strict_setup_matrix=strict_setup_matrix,
-                )
-            # Budget exhausted: fall through to the greedy heuristic, whose
-            # verdict is unproven (documented F7 bound).
-            inference_unproven = True
-        else:
-            # Size / parallelism beyond the exact-search envelope (KI-F7).
-            inference_unproven = True
+        if split.lanes is not None:
+            return split.lanes, False
 
+        # Proven infeasible or not searched to the end: the greedy walk surfaces
+        # the legacy diagnostics (MISSING_SETUP_ENTRY / SETUP_GAP_VIOLATION) and
+        # derives best-effort lanes for the aux-window math.
         before = len(violations)
-        lanes, aborted = self._assign_lanes_greedy(
+        greedy_lanes, aborted = self._assign_lanes_greedy(
             wc_id=wc_id,
             machine_assignments=machine_assignments,
             max_parallel=max_parallel,
@@ -711,23 +568,12 @@ class FeasibilityChecker:
             exhaustive=exhaustive,
             strict_setup_matrix=strict_setup_matrix,
         )
-        if inference_unproven and any(
+        if not split.proven and any(
             v.kind in _GREEDY_UNPROVEN_TRIGGER_KINDS and v.work_center_id == wc_id
             for v in violations[before:]
         ):
-            violations.append(
-                FeasibilityViolation(
-                    "LANE_INFERENCE_UNPROVEN",
-                    (
-                        f"Machine {wc_id}: lane inference used the greedy fallback "
-                        f"(n={len(machine_assignments)}, max_parallel={max_parallel} "
-                        f"exceeded exact bounds or exhausted the state budget); "
-                        f"hard lane/setup violations on this machine are UNPROVEN."
-                    ),
-                    work_center_id=wc_id,
-                )
-            )
-        return lanes, aborted
+            violations.append(_unproven_lanes(wc_id, len(machine_assignments), max_parallel))
+        return greedy_lanes, aborted
 
     def _assign_lanes_greedy(
         self,
@@ -810,7 +656,7 @@ class FeasibilityChecker:
         setup-matrix miss in non-exhaustive mode).
         """
         previous_assignment: Assignment | None = None
-        for assignment in sorted(sequence, key=lambda item: item.start_time):
+        for assignment in sorted(sequence, key=lambda item: (item.start_time, item.end_time)):
             if previous_assignment is None:
                 setup_window_start_by_op[assignment.operation_id] = assignment.start_time
                 previous_assignment = assignment
@@ -878,7 +724,7 @@ class FeasibilityChecker:
     ) -> None:
         """Lemma A: skipped serial sequences still need F1 occupancy starts."""
 
-        ordered = sorted(machine_assignments, key=lambda item: item.start_time)
+        ordered = sorted(machine_assignments, key=lambda item: (item.start_time, item.end_time))
         for index, assignment in enumerate(ordered):
             if index == 0:
                 setup_window_start_by_op[assignment.operation_id] = assignment.start_time
@@ -1024,6 +870,13 @@ class FeasibilityChecker:
             by_machine.setdefault(a.work_center_id, []).append(a)
 
         setup_window_start_by_op: dict[Any, Any] = {}
+        splits = infer_lanes(
+            problem,
+            assignments,
+            strict_setup_matrix=strict_setup_matrix,
+            max_ops=_LANE_EXACT_MAX_OPS,
+            max_lanes=_LANE_EXACT_MAX_PARALLEL,
+        )
 
         for wc_id, machine_assignments in by_machine.items():
             work_center = work_centers_by_id.get(wc_id)
@@ -1039,6 +892,7 @@ class FeasibilityChecker:
                     wc_id=wc_id,
                     machine_assignments=machine_assignments,
                     max_parallel=max_parallel,
+                    split=splits.get(wc_id),
                     ops_by_id=ops_by_id,
                     setup_lookup=setup_lookup,
                     violations=violations,
@@ -1120,6 +974,7 @@ class FeasibilityChecker:
             strict_grain=strict_grain,
             operation_ids=scoped_ops,
         )
+        _flag_unproven_lanes(splits, by_machine, work_centers_by_id, violations)
 
         return violations
 

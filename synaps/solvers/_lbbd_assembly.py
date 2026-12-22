@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from uuid import NAMESPACE_DNS, uuid5
 
 from synaps.calendar import delay_start_to_open_shift, processing_fits_calendar
+from synaps.solvers._lane_inference import lanes_by_setup
 from synaps.solvers.feasibility_checker import FeasibilityChecker, proven_hard_violations
 
 if TYPE_CHECKING:
@@ -42,7 +43,6 @@ class LaneGroupResolver:
         self._ops_by_id = ops_by_id
         self._setup_minutes_lookup = setup_minutes_lookup
         self._lane_tag_prefix = lane_tag_prefix
-        self._checker: FeasibilityChecker | None = None
 
     def groups(
         self, work_center_id: UUID, machine_assignments: list[Assignment]
@@ -55,16 +55,11 @@ class LaneGroupResolver:
             for a in machine_assignments:
                 groups.setdefault(a.lane_id, []).append(a)  # type: ignore[arg-type]
             return list(groups.values())
-        if self._checker is None:
-            self._checker = FeasibilityChecker()
-        ordered = sorted(machine_assignments, key=lambda a: (a.start_time, a.end_time))
-        inferred, _budget_exhausted = self._checker._assign_lanes_exact(
-            wc_id=work_center_id,
-            ordered=ordered,
-            max_parallel=wc.max_parallel,
-            ops_by_id=self._ops_by_id,
-            setup_lookup=self._setup_minutes_lookup,
-            strict_setup_matrix=False,
+        inferred = lanes_by_setup(
+            machine_assignments,
+            wc.max_parallel,
+            lambda assignment: self._ops_by_id[assignment.operation_id].state_id,
+            self._setup_minutes_lookup,
         )
         if inferred is None:
             return [machine_assignments]

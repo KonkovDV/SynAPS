@@ -40,8 +40,12 @@ from synaps.solvers._dispatch_support import (
     find_earliest_feasible_slot,
     has_aux_capacity_violation,
     recompute_assignment_setups,
+    stranded_operations,
 )
-from synaps.solvers._time_windows import operation_earliest_offset_minutes
+from synaps.solvers._time_windows import (
+    horizon_end_offset_minutes,
+    operation_earliest_offset_minutes,
+)
 from synaps.solvers.coverage_outcome import stamp_honest_coverage
 from synaps.solvers.feasibility_checker import FeasibilityChecker
 
@@ -58,6 +62,8 @@ from synaps.timegrain import duration_minutes_for
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from uuid import UUID
+
+    from synaps.model import Operation
 
 logger = logging.getLogger(__name__)
 
@@ -1491,17 +1497,24 @@ def _repair_cpsat_outcome(
             operation.eligible_wc_ids if operation.eligible_wc_ids else all_work_center_ids
         )
     }
+    # Fixed work elsewhere still matters when it holds a pool the subproblem needs.
+    pools_by_op: dict[Any, set[Any]] = {}
+    for requirement in problem.aux_requirements:
+        pools_by_op.setdefault(requirement.operation_id, set()).add(requirement.aux_resource_id)
+    needed_pools = set().union(*(pools_by_op.get(op_id, set()) for op_id in needed_ids))
     relevant_frozen_assignments = [
         assignment
         for assignment in frozen_assignments
         if assignment.work_center_id in relevant_machine_ids
+        or not needed_pools.isdisjoint(pools_by_op.get(assignment.operation_id, ()))
     ]
     frozen_assignments_by_op = {
         assignment.operation_id: assignment for assignment in frozen_assignments
     }
     # Wave 14 / C14-1: start from caller offsets (survive pred clear).
     offsets: dict[Any, int] = {
-        op_id: int(offset) for op_id, offset in dict(frozen_predecessor_end_offsets or {}).items()
+        op_id: math.ceil(offset)
+        for op_id, offset in dict(frozen_predecessor_end_offsets or {}).items()
     }
     for op_id in destroyed_op_ids:
         operation = ops_by_id.get(op_id)
@@ -1665,6 +1678,8 @@ def _repair_greedy_outcome(
         # freed successor ops jointly but _repair_greedy_outcome filtered them out,
         # leaving stale successor positions that conflicted with the new placements.
         radius=0,
+        # A failed repair is one lost iteration here, not worth an exact search.
+        exact_retry=False,
     )
 
     if result.status == SolverStatus.TIMEOUT:
@@ -1677,11 +1692,7 @@ def _repair_greedy_outcome(
         return RepairOutcome(
             status=RepairStatus.INFEASIBLE,
             assignments=(),
-            reason=(
-                f"greedy_status_{result.status.value}"
-                if hasattr(result.status, "value")
-                else f"greedy_status_{result.status}"
-            ),
+            reason=f"greedy_status_{result.status.value}",
         )
 
     repaired_assignments = [a for a in result.assignments if a.operation_id in destroyed_op_ids]
@@ -2700,6 +2711,7 @@ def _reanchor_against_frozen(
     for assignment in scheduled_assignments:
         machine_index.add(assignment)
 
+    release_offsets = _release_offset_by_op(problem)
     anchored_by_op = dict(frozen_assignments_by_op)
     pending_assignments = sorted(
         assignments,
@@ -2719,7 +2731,7 @@ def _reanchor_against_frozen(
 
         for assignment in pending_assignments:
             operation = ops_by_id[assignment.operation_id]
-            earliest_start = 0.0
+            earliest_start = release_offsets.get(operation.id, 0.0)
             required_resource_ids = {
                 requirement.aux_resource_id
                 for requirement in dispatch_context.requirements_by_op.get(
@@ -2762,6 +2774,7 @@ def _reanchor_against_frozen(
                     assignment.work_center_id,
                     current_earliest_start,
                     machine_index=machine_index,
+                    latest_end=horizon_end_offset_minutes(problem),
                 )
                 if slot is None:
                     break
@@ -3130,6 +3143,7 @@ class AlnsSolver(BaseSolver):
         # can run ops concurrently on a parallel machine instead of serializing
         # them and charging a phantom setup. lane_id is unrolled on the result.
         from synaps.solvers.greedy_dispatch import (
+            _map_assignments_onto_virtual_lanes,
             _unroll_lane_assignments,
             _virtualize_parallel_lanes,
         )
@@ -3143,6 +3157,11 @@ class AlnsSolver(BaseSolver):
             result = self._solve_core(problem, **kwargs)
             result.metadata["parallel_virtualization_skipped_due_to_frozen"] = True
             return stamp_honest_coverage(problem, result)
+        warm_start = kwargs.get("warm_start_assignments")
+        if virtual_to_original and warm_start:
+            kwargs["warm_start_assignments"] = _map_assignments_onto_virtual_lanes(
+                list(warm_start), virtual_to_original, problem
+            )
         result = self._solve_core(virtual_problem, **kwargs)
         _unroll_lane_assignments(result, virtual_to_original)
         return stamp_honest_coverage(problem, result)
@@ -3297,8 +3316,14 @@ class _AlnsRepairStats:
 
 @dataclass
 class _AlnsSearchState:
-    """Incumbent / current solution and loop counters."""
+    """Incumbent / current solution and loop counters.
 
+    ``missing`` is the request bank of Ropke & Pisinger (2006): operations the
+    current plan does not hold. While it is not empty, every destroy step puts
+    them up for repair, and a plan that holds more beats a cheaper one.
+    """
+
+    missing: set[UUID]
     current_assignments: list[Assignment]
     current_obj: ObjectiveValues
     current_cost: float
@@ -3317,6 +3342,7 @@ class _AlnsSearchState:
     no_improve_streak: int = 0
     no_improve_early_stop: bool = False
     stagnation_iteration: int | None = None
+    missing_attempts: int = 0
     # P3.3: EMA repair-time tracker.
     ema_repair_ms: float = 0.0
     ema_repair_samples: int = 0
@@ -3457,6 +3483,7 @@ class _AlnsRun:
         self.sdst = SdstMatrix.from_problem(problem)
         self.checker = FeasibilityChecker()
         self.dispatch_context = build_dispatch_context(problem)
+        self.release_offsets = _release_offset_by_op(problem)
         self.lower_bound = compute_relaxed_makespan_lower_bound(problem)
 
     # ---------------------------------------------------------- orchestration
@@ -3764,8 +3791,10 @@ class _AlnsRun:
     def _try_native_seed(self) -> ScheduleResult | None:
         """Task 24: fast complete packing via Rust ``greedy_repair_batch``.
 
-        Validated with a RELAXED check (complete + no internal machine overlap):
-        an ALNS initial solution need only be complete (Ropke & Pisinger 2006).
+        The kernel knows neither ``latest_finish`` nor the horizon. A late plan
+        is cheap, so as an incumbent it outlives every lawful candidate and the
+        run ends in an error: only a lawful packing may seed the search. Under
+        frozen work the re-anchoring that follows settles it.
         Small instances still tournament against the Python greedy seed.
         """
         self.native_initial_seed_attempted = True
@@ -3792,6 +3821,9 @@ class _AlnsRun:
             self.native_initial_seed_fallback_reason = "native_seed_infeasible"
             return None
         recompute_assignment_setups(native, self.dispatch_context)
+        if not self.frozen_assignments and not self._is_valid_complete_schedule(native):
+            self.native_initial_seed_fallback_reason = "native_seed_infeasible"
+            return None
         self.initial_solver_name, seed_assignments = _maybe_prefer_python_seed(
             self.problem,
             native,
@@ -3967,6 +3999,7 @@ class _AlnsRun:
             order_due_offsets=self.order_due_offsets,
         )
         self.search = _AlnsSearchState(
+            missing=self.problem_op_ids - {a.operation_id for a in current},
             current_assignments=current,
             current_obj=current_obj,
             current_cost=current_cost,
@@ -4050,6 +4083,8 @@ class _AlnsRun:
     def _calibrate_temperature(self) -> None:
         an = self.cfg.annealing
         if not (an.sa_auto_calibration_enabled and self.n_ops < APPEND_GAP_SCAN_MIN_OPS):
+            return
+        if self.search.missing:  # sampled deltas need complete plans
             return
         self.sa_calibrated_base_temp, self.sa_calibration_samples = _calibrate_sa_temperature(
             self.problem,
@@ -4181,6 +4216,8 @@ class _AlnsRun:
         size = (
             self.adaptive_destroy_current if budget.adaptive_destroy_enabled else self.destroy_size
         )
+        if self.search.missing:
+            return self._destroy_for_missing(size)
         destroyed_ids: set[UUID] = destroy_fn(
             self.search.current_assignments,
             self.problem,
@@ -4201,6 +4238,76 @@ class _AlnsRun:
             destroyed_ids, self.ops_by_id, self.successors_by_op, budget.max_destroy, self.rng
         )
 
+    def _destroy_for_missing(self, size: int) -> set[UUID]:
+        """Missing operations together with the work that stands in their way.
+
+        One missing operation is drawn; what shares a machine or a pool with it
+        leaves in the order of its distance from the window of that operation.
+        Each failed attempt frees one operation more. The set stays small enough
+        for the exact repair when the bank allows.
+        """
+        budget, search = self.cfg.budget, self.search
+        size += search.missing_attempts
+        search.missing_attempts += 1
+        limit = budget.max_destroy
+        if budget.use_cpsat_repair and len(search.missing) < budget.cpsat_max_destroy_ops:
+            limit = min(limit, budget.cpsat_max_destroy_ops)
+        waiting = sorted(search.missing, key=self.op_positions.__getitem__)
+        freed = set(waiting[:limit])
+        room = min(size, limit - len(freed))
+        if room > 0 and search.current_assignments:
+            wanted = self.ops_by_id[self.rng.choice(waiting)]
+            for op_id in self._in_the_way_of(wanted, search.current_assignments)[:room]:
+                if op_id not in self.fixed_op_ids:
+                    freed.add(op_id)
+        freed = _expand_successor_closure(freed, self.successors_by_op)
+        return _cap_destroy_set_preserving_successor_closure(
+            freed, self.ops_by_id, self.successors_by_op, budget.max_destroy, self.rng
+        )
+
+    def _with_stranded(self, destroyed_ids: set[UUID]) -> set[UUID]:
+        """Also free the work that would be illegal beside its new neighbour.
+
+        Left where it is, it would spoil every repair of the set.
+        """
+        by_start = sorted(
+            (*self.frozen_assignments, *self.search.current_assignments),
+            key=lambda a: a.start_time,
+        )
+        freed = destroyed_ids
+        while True:
+            sequences: dict[Any, list[Assignment]] = {
+                a.work_center_id: [] for a in by_start if a.operation_id in freed
+            }
+            for assignment in by_start:
+                if assignment.work_center_id in sequences:
+                    sequences[assignment.work_center_id].append(assignment)
+            stranded: set[UUID] = set()
+            for sequence in sequences.values():
+                stranded |= stranded_operations(self.dispatch_context, sequence, freed)
+            stranded &= self.problem_op_ids
+            if not stranded:
+                return freed
+            freed = _expand_successor_closure(freed | stranded, self.successors_by_op)
+
+    def _in_the_way_of(self, wanted: Operation, placed: list[Assignment]) -> list[UUID]:
+        """Placed operations sharing a machine or pool with ``wanted``, nearest first."""
+        requirements = self.dispatch_context.requirements_by_op
+        machines = set(wanted.eligible_wc_ids or self.dispatch_context.wc_by_id)
+        pools = {item.aux_resource_id for item in requirements.get(wanted.id, [])}
+        opens = self.horizon_start + timedelta(minutes=self.release_offsets.get(wanted.id, 0.0))
+        closes = wanted.latest_finish or self.problem.planning_horizon_end
+        ranked: list[tuple[float, float, int]] = []
+        for assignment in placed:
+            held = {item.aux_resource_id for item in requirements.get(assignment.operation_id, [])}
+            if assignment.work_center_id not in machines and pools.isdisjoint(held):
+                continue
+            outside = max(opens - assignment.end_time, assignment.start_time - closes, timedelta(0))
+            position = self.op_positions[assignment.operation_id]
+            ranked.append((outside.total_seconds(), self.rng.random(), position))
+        ranked.sort()
+        return [self.problem.operations[position].id for _, _, position in ranked]
+
     def _search_iteration(self, iteration: int) -> bool:
         """One destroy/repair/accept step; False ends the loop."""
         from synaps.solvers._alns_mab import charge_pair_reject
@@ -4212,6 +4319,7 @@ class _AlnsRun:
         if not destroyed_ids:
             charge_pair_reject(ops.pair_bandit, pair_idx)
             return True
+        destroyed_ids = self._with_stranded(destroyed_ids)
         internal_frozen = [
             a for a in search.current_assignments if a.operation_id not in destroyed_ids
         ]
@@ -4295,8 +4403,8 @@ class _AlnsRun:
         )
 
     def _candidate_is_sane(self, candidate: list[Assignment]) -> bool:
-        """Completeness, precedence, frozen precedence and occupancy sanity."""
-        if len({a.operation_id for a in candidate}) != self.n_ops:
+        """Coverage, precedence, frozen precedence and occupancy sanity."""
+        if len({a.operation_id for a in candidate}) < self.n_ops - len(self.search.missing):
             return False
         if _has_precedence_violation(candidate, self.ops_by_id):
             return False
@@ -4335,14 +4443,21 @@ class _AlnsRun:
         candidate_cache: Any,
         candidate_cost: float,
     ) -> float:
-        """Global-best / SA acceptance; returns the Ropke-Pisinger score."""
+        """Global-best / SA acceptance; returns the Ropke-Pisinger score.
+
+        Costs compare only at equal coverage: a plan that holds more operations
+        replaces the incumbent whatever it costs.
+        """
         search = self.search
         delta = candidate_cost - search.current_cost
-        if candidate_cost < search.best_cost:
+        holds_more = len(candidate) > len(search.current_assignments)
+        if holds_more or candidate_cost < search.best_cost:
             search.best_assignments = list(candidate)
             search.best_obj = candidate_obj
             search.best_cost = candidate_cost
             self._move_current(candidate, candidate_obj, candidate_cache, candidate_cost)
+            if holds_more:
+                self._note_coverage_gain()
             search.improvements += 1
             search.no_improve_streak = 0
             return _SIGMA_NEW_BEST
@@ -4358,6 +4473,17 @@ class _AlnsRun:
             search.sa_worsening_rejected += 1
         search.no_improve_streak += 1
         return 0.0
+
+    def _note_coverage_gain(self) -> None:
+        """Shrink the bank; annealing starts with the first complete plan."""
+        search = self.search
+        search.missing -= {a.operation_id for a in search.current_assignments}
+        search.missing_attempts = 0
+        if search.missing:
+            return
+        search.initial_cost = search.current_cost
+        self._calibrate_temperature()
+        search.temperature = self.effective_sa_initial_temp
 
     def _move_current(
         self,

@@ -29,13 +29,17 @@ from synaps.solvers._dispatch_support import (
     gap_scan_for,
     recompute_assignment_setups,
 )
-from synaps.solvers._time_windows import operation_earliest_offset_minutes
+from synaps.solvers._lane_inference import infer_lanes
+from synaps.solvers._time_windows import (
+    horizon_end_offset_minutes,
+    operation_earliest_offset_minutes,
+)
 from synaps.solvers._virtual_lanes import operation_on_lanes
 from synaps.solvers.coverage_outcome import stamp_honest_coverage
 from synaps.timegrain import min_duration_minutes_for, physical_processing_minutes_for
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
 
 def _edge_bound(
@@ -269,53 +273,54 @@ def _virtualize_parallel_lanes(
 def _map_assignments_onto_virtual_lanes(
     assignments: list[Assignment],
     virtual_to_original: dict[Any, Any],
+    problem: ScheduleProblem,
+    *,
+    loose: Collection[Any] = (),
 ) -> list[Assignment]:
-    """Map original-WC frozen assignments onto virtual lanes.
+    """Put a plan of the stated machines onto their virtual lanes.
 
-    Used by IncrementalRepair so ``max_parallel > 1`` is explicit lane
-    virtualization rather than silent serialization or a hard ERROR.
-    Overlapping frozen ops on the same WC pack onto distinct lanes when
-    a free lane exists; leftover overlap stays on the earliest-free lane
-    so the repair neighbourhood can still move the disrupted ops.
+    The lanes are the ones the plan names or, when it names none, a split the
+    notary would accept: the plan itself is then one way to complete whatever is
+    left of it. ``loose`` operations are about to be placed anew. When there is
+    no lawful split because of them, they have no say in it.
     """
-    if not virtual_to_original or not assignments:
-        return list(assignments)
-
-    original_to_lanes: dict[Any, list[Any]] = {}
+    lanes_of: dict[Any, list[Any]] = {}
     for lane_id, original_id in virtual_to_original.items():
-        original_to_lanes.setdefault(original_id, []).append(lane_id)
-    for lane_ids in original_to_lanes.values():
-        lane_ids.sort(key=str)
+        lanes_of.setdefault(original_id, []).append(lane_id)
+    settled = assignments
+    splits = infer_lanes(problem, settled)
+    if loose and not all(split.lawful for split in splits.values()):
+        settled = [a for a in assignments if a.operation_id not in loose]
+        splits = infer_lanes(problem, settled)
+    lane_by_op: dict[Any, Any] = {}
+    for original_id, lanes in lanes_of.items():
+        rows = [a for a in settled if a.work_center_id == original_id]
+        named: dict[Any, list[Assignment]] = {}
+        for row in rows:
+            named.setdefault(row.lane_id, []).append(row)
+        split = splits.get(original_id)
+        groups = list(named.values()) if split is None else split.lanes or []
+        if len(groups) <= len(lanes):
+            own = {group[0].lane_id for group in groups} & set(lanes)
+            spare = iter([lane_id for lane_id in lanes if lane_id not in own])
+            for group in groups:
+                keeps_name = split is None and group[0].lane_id in own
+                lane = group[0].lane_id if keeps_name else next(spare)
+                lane_by_op.update((row.operation_id, lane) for row in group)
 
-    lane_free_at: dict[Any, Any] = {}
-    mapped_by_op: dict[Any, Assignment] = {}
-    for assignment in sorted(
-        assignments,
-        key=lambda item: (item.start_time, item.end_time, str(item.operation_id)),
-    ):
-        lanes = original_to_lanes.get(assignment.work_center_id)
+    free_at: dict[Any, Any] = {}
+    mapped = {}
+    for row in sorted(assignments, key=lambda a: (a.start_time, a.end_time, str(a.operation_id))):
+        lanes = lanes_of.get(row.work_center_id, [])
         if not lanes:
-            mapped_by_op[assignment.operation_id] = assignment
             continue
-        chosen = None
-        if assignment.lane_id is not None and assignment.lane_id in virtual_to_original:
-            chosen = assignment.lane_id
-        else:
-            for lane_id in lanes:
-                free_at = lane_free_at.get(lane_id)
-                if free_at is None or free_at <= assignment.start_time:
-                    chosen = lane_id
-                    break
-            if chosen is None:
-                chosen = min(
-                    lanes,
-                    key=lambda lane_id: lane_free_at.get(lane_id, assignment.start_time),
-                )
-        mapped = assignment.model_copy(update={"work_center_id": chosen, "lane_id": chosen})
-        mapped_by_op[assignment.operation_id] = mapped
-        lane_free_at[chosen] = max(lane_free_at.get(chosen, mapped.end_time), mapped.end_time)
-
-    return [mapped_by_op.get(assignment.operation_id, assignment) for assignment in assignments]
+        lane = lane_by_op.get(row.operation_id)
+        if lane is None:
+            idle = [k for k in lanes if k not in free_at or free_at[k] <= row.start_time]
+            lane = idle[0] if idle else min(lanes, key=free_at.__getitem__)
+        free_at[lane] = max(free_at.get(lane, row.end_time), row.end_time)
+        mapped[row.operation_id] = row.model_copy(update={"work_center_id": lane, "lane_id": lane})
+    return [mapped.get(row.operation_id, row) for row in assignments]
 
 
 def _unroll_lane_assignments(result: ScheduleResult, virtual_to_original: dict[Any, Any]) -> None:
@@ -360,6 +365,7 @@ def _collect_atcs_records(
     polled before every slot search and aborts with its result.
     """
     horizon_start = problem.planning_horizon_start
+    horizon_minutes = horizon_end_offset_minutes(problem)
     records: list[dict[str, Any]] = []
     for op in ready:
         order = orders_by_id[op.order_id]
@@ -385,6 +391,7 @@ def _collect_atcs_records(
                 pred_end,
                 machine_index=machine_idx,
                 gap_scan=_gap_scan_for(n_total_ops, op),
+                latest_end=horizon_minutes,
             )
             if slot is None:
                 continue
@@ -741,8 +748,8 @@ class GreedyDispatch(BaseSolver):
 
 def _greedy_complete(
     dispatch_context: Any,
+    problem: ScheduleProblem,
     orders_by_id: dict[Any, Any],
-    horizon_start: Any,
     assignments: list[Assignment],
     scheduled_ops: set[Any],
     op_end_offsets: dict[Any, float],
@@ -752,6 +759,8 @@ def _greedy_complete(
     t0: float | None = None,
 ) -> tuple[list[Assignment], float] | None:
     """Completion-to-go rollout; None if the partial cannot be completed."""
+    horizon_start = problem.planning_horizon_start
+    horizon_minutes = horizon_end_offset_minutes(problem)
     machine_idx = MachineIndex(dispatch_context)
     for assignment in assignments:
         machine_idx.add(assignment)
@@ -789,6 +798,7 @@ def _greedy_complete(
                     pred_end,
                     machine_index=machine_idx,
                     gap_scan=_gap_scan_for(n_scan, op),
+                    latest_end=horizon_minutes,
                 )
                 if slot is None:
                     continue
@@ -867,9 +877,9 @@ class BeamSearchDispatch(BaseSolver):
             if deadline is not None:
                 inner_kwargs["time_limit_s"] = max(0.1, deadline - time.monotonic())
             candidate = self._solve_core(virtual_problem, width, **inner_kwargs)
-            if best is None or (
-                candidate.objective.makespan_minutes < best.objective.makespan_minutes
-            ):
+            # A partial schedule is short because operations are missing: the
+            # makespans of two widths compare only at the same coverage.
+            if best is None or _coverage_then_makespan(candidate) < _coverage_then_makespan(best):
                 best = candidate
             if candidate.status is SolverStatus.TIMEOUT:
                 break
@@ -882,6 +892,10 @@ class BeamSearchDispatch(BaseSolver):
     ) -> ScheduleResult:
         """One filtered beam search of width ``beam_width`` (see :class:`_BeamRun`)."""
         return _BeamRun(self, problem, beam_width, kwargs).execute()
+
+
+def _coverage_then_makespan(result: ScheduleResult) -> tuple[int, float]:
+    return -len(result.assignments), result.objective.makespan_minutes
 
 
 _BeamState = tuple[list[Assignment], set[Any], dict[Any, float], list[Any]]
@@ -1065,8 +1079,8 @@ class _BeamRun:
             return timed_out
         rollout = _greedy_complete(
             self.dispatch_context,
+            self.problem,
             self.orders_by_id,
-            self.horizon_start,
             new_assignments,
             new_scheduled,
             new_offsets,
