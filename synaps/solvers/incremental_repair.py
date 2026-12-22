@@ -24,6 +24,7 @@ from synaps.solvers._dispatch_support import (
     gap_scan_for,
     with_actual_setups,
 )
+from synaps.solvers._native_dispatch import NO_SLOT, NativeShop, build_native_shop
 from synaps.solvers._time_windows import (
     horizon_end_offset_minutes,
     operation_earliest_offset_minutes,
@@ -285,7 +286,9 @@ class IncrementalRepair(BaseSolver):
         num_workers = max(
             1, int(kwargs.get("cpsat_fallback_num_workers", kwargs.get("num_workers", 1)))
         )
-        dispatch_context = build_dispatch_context(problem)
+        shop: NativeShop | None = kwargs.get("shop")
+        dispatch_context = shop.context if shop else build_dispatch_context(problem)
+        shop = shop or build_native_shop(problem, dispatch_context)
 
         # Neighbourhood: disrupted ops + `radius` downstream successors, minus frozen.
         neighbourhood = _repair_neighbourhood(
@@ -311,7 +314,7 @@ class IncrementalRepair(BaseSolver):
             )
             return _JudgedPlan(repaired, unrepaired, used_cpsat, rows, total_setup, notary)
 
-        loop = _GreedyRepairLoop(problem, dispatch_context, frozen)
+        loop = _GreedyRepairLoop(problem, dispatch_context, frozen, shop=shop)
         unrepaired, slot_missing = loop.run(
             [op for op in problem.operations if op.id in neighbourhood]
         )
@@ -397,15 +400,19 @@ class _GreedyRepairLoop:
         problem: ScheduleProblem,
         dispatch_context: DispatchContext,
         frozen: list[Assignment],
+        shop: NativeShop | None = None,
     ) -> None:
+        self.shop = shop if shop is not None and shop.knows(frozen) else None
         self.dispatch_context = dispatch_context
+        self.frozen = frozen
         self.op_positions = {op.id: index for index, op in enumerate(problem.operations)}
         self.orders_by_id = {o.id: o for o in problem.orders}
         self.horizon_start = problem.planning_horizon_start
         self.horizon_minutes = horizon_end_offset_minutes(problem)
+        self.fixed_successors = _fixed_successor_starts(problem, frozen)
         self.closes = {
             operation_id: (start - self.horizon_start).total_seconds() / 60.0
-            for operation_id, start in _fixed_successor_starts(problem, frozen).items()
+            for operation_id, start in self.fixed_successors.items()
         }
         self.all_wc_ids = [work_center.id for work_center in problem.work_centers]
         self.repaired: list[Assignment] = []
@@ -429,6 +436,12 @@ class _GreedyRepairLoop:
                 self.op_positions[operation.id],
             ),
         )
+        if self.shop is not None:
+            placed = self.shop.repair(self.frozen, remaining_repair, self.fixed_successors)
+            self.repaired = self.shop.assignments(placed)
+            self.scheduled_ids.update(row.operation_id for row in self.repaired)
+            left = [op for op in remaining_repair if op.id not in self.scheduled_ids]
+            return left, placed[0] == NO_SLOT
         while remaining_repair:
             ready = [
                 operation

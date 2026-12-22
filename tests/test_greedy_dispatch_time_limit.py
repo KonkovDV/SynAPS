@@ -37,6 +37,7 @@ def build_medium_problem(*, n_ops: int = 300) -> ScheduleProblem:
 
 
 def test_greedy_dispatch_returns_timeout_when_budget_exhausted(
+    python_loops: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GreedyDispatch must honour time_limit_s and return TIMEOUT + partial."""

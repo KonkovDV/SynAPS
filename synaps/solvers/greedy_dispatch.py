@@ -30,6 +30,14 @@ from synaps.solvers._dispatch_support import (
     recompute_assignment_setups,
 )
 from synaps.solvers._lane_inference import infer_lanes
+from synaps.solvers._native_dispatch import (
+    DONE,
+    NO_SLOT,
+    NOTHING_READY,
+    TIMED_OUT,
+    NativeShop,
+    build_native_shop,
+)
 from synaps.solvers._time_windows import (
     horizon_end_offset_minutes,
     operation_earliest_offset_minutes,
@@ -40,6 +48,14 @@ from synaps.timegrain import min_duration_minutes_for, physical_processing_minut
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
+
+    from synaps.solvers._dispatch_support import DispatchContext
+
+#: Why a dispatch ended before every operation was placed.
+_STUCK = {
+    NOTHING_READY: "no ready operations available; precedence graph may contain a cycle",
+    NO_SLOT: "no feasible constructive slot found",
+}
 
 
 def _edge_bound(
@@ -568,6 +584,7 @@ class GreedyDispatch(BaseSolver):
                 seen.add(rule)
                 candidate_rules.append(rule)
 
+        shop = build_native_shop(virtual_problem, build_dispatch_context(virtual_problem))
         best_result: ScheduleResult | None = None
         best_key: tuple[float, float, float] | None = None
         best_rule = candidate_rules[0]
@@ -583,7 +600,9 @@ class GreedyDispatch(BaseSolver):
             if deadline is not None:
                 inner_kwargs["time_limit_s"] = max(0.1, deadline - time.monotonic())
             candidate_solver = GreedyDispatch(k1=k1, k2=k2, k3=k3)
-            candidate_result = candidate_solver._solve_core(virtual_problem, **inner_kwargs)
+            candidate_result = candidate_solver._solve_core(
+                virtual_problem, shop=shop, **inner_kwargs
+            )
             evaluated += 1
             candidate_key = objective_sort_key(
                 evaluate(virtual_problem, candidate_result.assignments),
@@ -600,14 +619,29 @@ class GreedyDispatch(BaseSolver):
         best_result.metadata["priority_rule_selected"] = list(best_rule)
         return best_result
 
-    def _solve_core(self, problem: ScheduleProblem, **kwargs: Any) -> ScheduleResult:
+    def _solve_core(
+        self, problem: ScheduleProblem, *, shop: NativeShop | None = None, **kwargs: Any
+    ) -> ScheduleResult:
         """Serial schedule generation: ATCS picks the op, earliest completion the machine."""
         t0 = time.monotonic()
-        acceleration_status = get_acceleration_status()
         time_limit_s = _dispatch_time_limit(kwargs)
+        dispatch_context = shop.context if shop else build_dispatch_context(problem)
+        shop = shop or build_native_shop(problem, dispatch_context)
+        if shop is not None:
+            return self._solve_native(problem, shop, t0, time_limit_s)
+        return self._solve_in_python(problem, dispatch_context, t0, time_limit_s)
+
+    def _solve_in_python(
+        self,
+        problem: ScheduleProblem,
+        dispatch_context: DispatchContext,
+        t0: float,
+        time_limit_s: float | None,
+    ) -> ScheduleResult:
+        """The loop the native kernel is held against."""
+        acceleration_status = get_acceleration_status()
         orders_by_id = {o.id: o for o in problem.orders}
         wc_by_id = {wc.id: wc for wc in problem.work_centers}
-        dispatch_context = build_dispatch_context(problem)
         horizon_start = problem.planning_horizon_start
         n_total_ops = len(problem.operations)
         scheduled_ops: set[Any] = set()
@@ -615,6 +649,12 @@ class GreedyDispatch(BaseSolver):
         assignments: list[Assignment] = []
         machine_idx = MachineIndex(dispatch_context)
         edges = DispatchPrecedence.build(problem.precedence_edges)
+
+        def stuck(reason: int) -> ScheduleResult:
+            return self._error_result(
+                assignments, horizon_start, t0, acceleration_status, _STUCK[reason]
+            )
+
         while len(scheduled_ops) < n_total_ops:
             if time_limit_s is not None and (time.monotonic() - t0) > time_limit_s:
                 return self._timeout_result(
@@ -634,13 +674,7 @@ class GreedyDispatch(BaseSolver):
                 and edges.ready(op.id, scheduled_ops)
             ]
             if not ready:
-                return self._error_result(
-                    assignments,
-                    horizon_start,
-                    t0,
-                    acceleration_status,
-                    "no ready operations available; precedence graph may contain a cycle",
-                )
+                return stuck(NOTHING_READY)
             records, _ = _collect_atcs_records(
                 problem=problem,
                 dispatch_context=dispatch_context,
@@ -654,13 +688,7 @@ class GreedyDispatch(BaseSolver):
                 edges=edges,
             )
             if not records:
-                return self._error_result(
-                    assignments,
-                    horizon_start,
-                    t0,
-                    acceleration_status,
-                    "no feasible constructive slot found",
-                )
+                return stuck(NO_SLOT)
             best_record = self._select_record(records, _ready_p_bar(ready))
             new_assignment = _assignment_from_record(best_record, horizon_start)
             assignments.append(new_assignment)
@@ -679,6 +707,37 @@ class GreedyDispatch(BaseSolver):
             t0=t0,
             metadata={"acceleration": acceleration_status},
         )
+
+    def _solve_native(
+        self, problem: ScheduleProblem, shop: NativeShop, t0: float, time_limit_s: float | None
+    ) -> ScheduleResult:
+        """The same trajectory in the native kernel."""
+        placed = shop.kernel.greedy(self._k1, self._k2, self._k3, time_limit_s)
+        assignments = shop.assignments(placed)
+        status, origin = placed[0], problem.planning_horizon_start
+        acceleration_status = get_acceleration_status()
+        if status == DONE:
+            return _dispatch_feasible_result(
+                solver_name=self.name,
+                assignments=assignments,
+                makespan=None,
+                dispatch_context=shop.context,
+                problem=problem,
+                horizon_start=origin,
+                t0=t0,
+                metadata={"acceleration": acceleration_status},
+            )
+        if status == TIMED_OUT:
+            return self._timeout_result(
+                assignments,
+                origin,
+                t0,
+                acceleration_status,
+                time_limit_s or 0.0,
+                len(problem.operations),
+                len(assignments),
+            )
+        return self._error_result(assignments, origin, t0, acceleration_status, _STUCK[status])
 
     def _select_record(self, records: list[dict[str, Any]], ready_p_bar: float) -> dict[str, Any]:
         """ATCS chooses WHICH operation; earliest completion chooses its machine.
@@ -869,6 +928,13 @@ class BeamSearchDispatch(BaseSolver):
         if time_limit_s_raw is not None:
             deadline = time.monotonic() + max(0.1, float(time_limit_s_raw))
         best: ScheduleResult | None = None
+        shop = build_native_shop(virtual_problem, build_dispatch_context(virtual_problem))
+        if shop is not None:
+            # All widths run side by side against the same clock; the narrowest wins a tie.
+            results = self._solve_native(virtual_problem, shop, kwargs)
+            best = min(results, key=_coverage_then_makespan)
+            _unroll_lane_assignments(best, virtual_to_original)
+            return stamp_honest_coverage(problem, best)
         # Always finish width=1 so a zero-remaining budget cannot skip solve().
         for width in range(1, self._beam_width + 1):
             if best is not None and deadline is not None and time.monotonic() >= deadline:
@@ -886,6 +952,46 @@ class BeamSearchDispatch(BaseSolver):
         assert best is not None
         _unroll_lane_assignments(best, virtual_to_original)
         return stamp_honest_coverage(problem, best)
+
+    def _solve_native(
+        self, problem: ScheduleProblem, shop: NativeShop, kwargs: dict[str, Any]
+    ) -> list[ScheduleResult]:
+        """Results of the widths 1..B from the native kernel, narrowest first."""
+        t0 = time.monotonic()
+        limit = _dispatch_time_limit(kwargs)
+        rule = (self._k1, self._k2, self._k3)
+        metadata = {"acceleration": get_acceleration_status(), "beam_width": self._beam_width}
+        results = []
+        for placed in shop.kernel.beam(self._beam_width, *rule, limit):
+            assignments = shop.assignments(placed)
+            if placed[0] == TIMED_OUT:
+                result = _dispatch_timeout_result(
+                    solver_name=self.name,
+                    problem=problem,
+                    assignments=assignments,
+                    t0=t0,
+                    acceleration_status=metadata["acceleration"],
+                    time_limit_s=limit,
+                    extra_metadata={
+                        "beam_width": self._beam_width,
+                        "scheduled_ops": len(assignments),
+                    },
+                )
+            elif placed[0] == DONE:
+                result = _dispatch_feasible_result(
+                    solver_name=self.name,
+                    assignments=assignments,
+                    makespan=None,
+                    dispatch_context=shop.context,
+                    problem=problem,
+                    horizon_start=problem.planning_horizon_start,
+                    t0=t0,
+                    metadata=dict(metadata),
+                )
+            else:
+                result = GreedyDispatch(*rule).solve(problem, **kwargs)
+            results.append(result)
+        return results
 
     def _solve_core(
         self, problem: ScheduleProblem, beam_width: int, **kwargs: Any

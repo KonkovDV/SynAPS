@@ -1,5 +1,12 @@
 mod cpu;
+mod dispatch;
+mod dispatch_shop;
 mod list_schedule;
+mod occupancy;
+mod plan;
+#[cfg(test)]
+mod sample;
+mod shop;
 
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
@@ -1561,6 +1568,7 @@ fn greedy_repair_batch<'py>(
 fn synaps_native(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SynApsEngine>()?;
     module.add_class::<NativeSdstBatchLookup>()?;
+    module.add_class::<dispatch_shop::DispatchShop>()?;
     module.add_function(wrap_pyfunction!(compute_atcs_log_score, module)?)?;
     module.add_function(wrap_pyfunction!(compute_atcs_log_scores_batch, module)?)?;
     module.add_function(wrap_pyfunction!(

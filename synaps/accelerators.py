@@ -37,6 +37,8 @@ _native_NativeSdstBatchLookup: type | None = None  # noqa: N816 - legacy test ho
 _native_compute_destroy_worst_scores: Callable[..., Any] | None = None
 _native_greedy_repair_batch: Callable[..., Any] | None = None
 _native_list_schedule_cover: Callable[..., Any] | None = None
+#: Dispatch kernel, a class: see ``synaps.solvers._native_dispatch``.
+native_dispatch_shop: Callable[..., Any] | None = None
 
 if os.getenv("SYNAPS_DISABLE_NATIVE_ACCELERATION") == "1":
     _native_compute_atcs_log_score = None
@@ -132,6 +134,7 @@ else:
             "list_schedule_cover",
             None,
         )
+        native_dispatch_shop = getattr(_synaps_native, "DispatchShop", None)
 
 
 def compute_atcs_log_score(
@@ -193,6 +196,7 @@ def _native_kernel_flags() -> dict[str, bool]:
         "destroy_worst_scores": _native_compute_destroy_worst_scores is not None,
         "greedy_repair_batch": _native_greedy_repair_batch is not None,
         "list_schedule_cover": _native_list_schedule_cover is not None,
+        "dispatch": native_dispatch_shop is not None,
     }
 
 
@@ -224,6 +228,7 @@ def get_acceleration_status() -> dict[str, Any]:
         "destroy_worst_scores_backend": "native" if kernels["destroy_worst_scores"] else "python",
         "greedy_repair_batch_backend": "native" if kernels["greedy_repair_batch"] else "python",
         "list_schedule_cover_backend": "native" if kernels["list_schedule_cover"] else "python",
+        "dispatch_backend": "native" if kernels["dispatch"] else "python",
     }
 
 

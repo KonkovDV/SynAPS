@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Native dispatch kernel.** GREED, the priority-rule sweep, BEAM and the
+  constructive half of `IncrementalRepair` run in `synaps_native`
+  (`DispatchShop`; Python side `synaps/solvers/_native_dispatch.py`). The
+  occupancy rule has one Rust home, `occupancy.rs`: machine shifts, resource
+  shifts, pools, setups, windows and minimum time lags on an integer clock.
+  An operation keeps the slot found for it until an insertion touches its
+  machine or its pools, so a dispatch step no longer rescans every ready
+  operation. The Python loops stay as the reference and run when the module is
+  missing or the setup tables are too large to be dense. Same rows in the same
+  order: `tests/test_native_dispatch.py` (random problems with every rule at
+  once), golden snapshots differ only in the `acceleration` flags
+  (`dispatch`, `dispatch_backend`).
 - **T-06: sound LBBD master relaxation (`sound_cuts=True`, opt-in).**
   `synaps/solvers/_lbbd_sound.py` adds valid inequalities of the scheduling
   problem to the LBBD master instead of discounted optimality cuts (KI-S3):
